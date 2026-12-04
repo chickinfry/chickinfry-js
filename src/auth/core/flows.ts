@@ -65,8 +65,9 @@ export class Flows {
     const invite = await this.lockInvite(tx, email, inviteCode);
     const user = await tx.createUser(email, passwordHash);
     if (invite) await tx.updateInvite(invite.id, {redeemedAt: this.timestamp(), redeemedBy: user.id});
+    const authenticatedAt = this.timestamp();
     await creating(publicUser(user));
-    return this.issue(tx, user, transport, previousCredential);
+    return this.issue(tx, user, transport, authenticatedAt, previousCredential);
   }
 
   async prepareSignin(email: string, password: string, callerIp?: string) {
@@ -76,11 +77,12 @@ export class Flows {
     const user = await this.db.userByEmail(email);
     const matched = await verifyPassword(password, user?.passwordHash ?? null);
     if (!matched || !user || user.disabledAt !== null) throw new AuthError("invalid_credentials", 401);
+    const authenticatedAt = this.timestamp();
     const unverified = this.options.email?.verification === "required" && !emailSigninAllowed(user.emailVerifiedAt);
     const previous = unverified ? await this.db.liveActionToken(user.id, "email_verification", this.timestamp()) : undefined;
     const mailAllowed = unverified && (!previous || this.now() - Date.parse(previous.createdAt) >= emailPolicy.codeResendMillis) &&
       await this.allowMail(user.email, callerIp);
-    return {user, mailAllowed};
+    return {user, mailAllowed, authenticatedAt};
   }
 
   async commitSignin(tx: Store, prepared: Awaited<ReturnType<Flows["prepareSignin"]>>, transport: SessionTransport, previousCredential: string) {
@@ -92,7 +94,7 @@ export class Flows {
         ? await this.issueActionToken(tx, user.id, user.email, "email_verification") : undefined;
       return {mail};
     }
-    return {tokens: await this.issue(tx, user, transport, previousCredential)};
+    return {tokens: await this.issue(tx, user, transport, prepared.authenticatedAt, previousCredential)};
   }
 
   async commitEmailSignup(tx: Store, input: Awaited<ReturnType<Flows["prepareSignup"]>> & {attempt: string}) {
@@ -144,7 +146,7 @@ export class Flows {
     await tx.markEmailVerified(created.id, verifiedAt);
     if (invite) await tx.updateInvite(invite.id, {redeemedAt: verifiedAt, redeemedBy: created.id});
     await creating(publicUser(created));
-    const result = await this.issue(tx, {...created, emailVerifiedAt: verifiedAt}, transport, previousCredential);
+    const result = await this.issue(tx, {...created, emailVerifiedAt: verifiedAt}, transport, verifiedAt, previousCredential);
     for (const attempt of await tx.signupsByEmail(row.email)) await tx.deleteSignup(attempt.id);
     return result;
   }
@@ -215,7 +217,7 @@ export class Flows {
     if (!await tx.consumeActionToken(row.id, "email_verification", this.timestamp())) return undefined;
     const verifiedAt = this.timestamp();
     await tx.markEmailVerified(user.id, verifiedAt);
-    return this.issue(tx, {...user, emailVerifiedAt: verifiedAt}, transport, previousCredential);
+    return this.issue(tx, {...user, emailVerifiedAt: verifiedAt}, transport, verifiedAt, previousCredential);
   }
 
   async commitPasswordReset(tx: Store, input: Awaited<ReturnType<Flows["preparePasswordReset"]>>) {
@@ -286,12 +288,15 @@ export class Flows {
       await this.rateLimitSignup(email);
       await this.checkInvite(this.db, email, inviteCode);
     }
-    return {providerID, identity, email};
+    const verifiedAt = typeof identity.authenticatedAt === "string" ? Date.parse(identity.authenticatedAt) : NaN;
+    const normalized = Number.isFinite(verifiedAt) && verifiedAt <= this.now() ? new Date(verifiedAt).toISOString() : null;
+    const authenticatedAt = normalized === identity.authenticatedAt ? normalized : null;
+    return {providerID, identity, email, authenticatedAt};
   }
 
   async commitIdentity(tx: Store, input: Awaited<ReturnType<Flows["prepareIdentity"]>>, inviteCode: string,
     transport: SessionTransport, previousCredential: string, creating: (user: AuthUser) => Promise<void>) {
-    const {providerID, identity, email} = input;
+    const {providerID, identity, email, authenticatedAt} = input;
     const stored = await tx.identity(providerID, identity.subject);
     const invite = stored ? undefined : await this.lockInvite(tx, email, inviteCode);
     const user = stored
@@ -303,7 +308,7 @@ export class Flows {
       await tx.createIdentity(providerID, identity.subject, user.id);
       await creating(publicUser(user));
     }
-    return this.issue(tx, user, transport, previousCredential);
+    return this.issue(tx, user, transport, authenticatedAt, previousCredential);
   }
 
   async startDevice(input: {deviceName?: unknown}, callerIp?: string): Promise<DeviceAuthorization> {
@@ -359,7 +364,7 @@ export class Flows {
     return candidate;
   }
 
-  async approveDevice(user: {id: string}, code: string, callerIp?: string): Promise<DeviceApproval> {
+  async approveDevice(user: {id: string; authenticatedAt?: string | null}, code: string, callerIp?: string): Promise<DeviceApproval> {
     return this.decideDevice(user, code, "approved", callerIp);
   }
 
@@ -367,11 +372,11 @@ export class Flows {
     return this.decideDevice(user, code, "denied", callerIp);
   }
 
-  private async decideDevice(user: {id: string}, code: string, status: "approved" | "denied", callerIp?: string): Promise<DeviceApproval> {
+  private async decideDevice(user: {id: string; authenticatedAt?: string | null}, code: string, status: "approved" | "denied", callerIp?: string): Promise<DeviceApproval> {
     const candidate = await this.lookupDevice(code, callerIp, user.id);
     const now = this.timestamp();
     const values = status === "approved"
-      ? {status, userId: user.id, approvedAt: now}
+      ? {status, userId: user.id, approvedAt: now, authenticatedAt: user.authenticatedAt ?? null}
       : {status};
     const updated = await this.db.updatePendingDeviceRequest(candidate.id, now, values);
     if (!updated) throw new AuthError("device_code_used", 400);
@@ -407,7 +412,7 @@ export class Flows {
     if (!claimed || claimed.userId === null) throw new AuthError("access_denied", 400);
     const user = await tx.user(claimed.userId);
     if (!user || user.disabledAt !== null) throw new AuthError("access_denied", 400);
-    return this.issue(tx, user, "native") as Promise<Tokens>;
+    return this.issue(tx, user, "native", claimed.authenticatedAt) as Promise<Tokens>;
   }
 
   async prepareRefresh(refreshToken: string) {
@@ -583,10 +588,10 @@ export class Flows {
         firstLoginAt: new Date(state.firstLoginAt).toISOString(), lastRenewedAt: new Date(now).toISOString()});
     } else if (!Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) <= now) return undefined;
     else if (state.expiresAt < Date.parse(expiresAt)) expiresAt = new Date(state.expiresAt).toISOString();
-    return {id: user.id, email: user.email, sessionId: session.id, expiresAt, emailVerified: user.emailVerifiedAt !== null};
+    return {id: user.id, email: user.email, sessionId: session.id, authenticatedAt: session.authenticatedAt, expiresAt, emailVerified: user.emailVerifiedAt !== null};
   }
 
-  private async issue(tx: Store, user: AppAuthUsersRow, transport: SessionTransport, previousCredential = ""): Promise<Tokens | BrowserSession> {
+  private async issue(tx: Store, user: AppAuthUsersRow, transport: SessionTransport, authenticatedAt: string | null, previousCredential = ""): Promise<Tokens | BrowserSession> {
     if (this.options.email?.verification === "required" && !emailSigninAllowed(user.emailVerifiedAt)) {
       throw new AuthError(emailPolicy.unverifiedCode, emailPolicy.unverifiedStatus);
     }
@@ -603,7 +608,7 @@ export class Flows {
     const refreshExpiresAt = new Date(sessionExpiry(this.policy, issuedAt, issuedAt)).toISOString();
     const expiresAt = transport === "browser" ? refreshExpiresAt : new Date(issuedAt + accessLifetimeMillis).toISOString();
     const session = await tx.createSession({userId: user.id, tokenHash: hashToken(accessToken), userSessionVersion: user.sessionVersion, expiresAt, transport,
-      createdAt: timestamp, firstLoginAt: timestamp, lastRenewedAt: timestamp});
+      authenticatedAt, createdAt: timestamp, firstLoginAt: timestamp, lastRenewedAt: timestamp});
     if (transport === "browser") return {credential: accessToken, cookieMaxAge: cookieMaxAge(this.policy, issuedAt, issuedAt),
       id: user.id, email: user.email, sessionId: session.id, expiresAt, emailVerified: user.emailVerifiedAt !== null};
     const refreshToken = randomToken();

@@ -146,6 +146,25 @@ test("lease adapters reject transaction settings while preserving hook timeouts"
 
 const url = process.env.CHIK_TEST_RUNTIME_DATABASE_URL ?? process.env.CHIK_TEST_DATABASE_URL;
 
+test("an upgraded database preserves old sessions and stamps confirmed new sessions",
+  {skip: !url || !process.env.CHIK_TEST_LEGACY_AUTH_SESSION}, async t => {
+    const {createPostgresPort} = await import("../internal/database/dist/postgres.js");
+    const {invokeAuth} = await import("../dist/auth/router.js");
+    const port = createPostgresPort(url);
+    t.after(() => port.close());
+    const now = Date.now();
+    const auth = new Auth(port, [], () => now);
+    const old = await auth.session(process.env.CHIK_TEST_LEGACY_AUTH_SESSION);
+    assert.equal(old.sessionId, "22222222-2222-4222-8222-222222222222");
+    assert.equal(old.authenticatedAt, null);
+    const {access_token: issued} = await invokeAuth(auth, "auth.signup", {
+      email: randomUUID() + "@example.test", password: randomBytes(32).toString("base64url"),
+    }, request());
+    const current = await auth.session(issued);
+    assert.notEqual(current.sessionId, old.sessionId);
+    assert.equal(current.authenticatedAt, new Date(now).toISOString());
+  });
+
 test("MFA enrollment commits before becoming visible and accepts each proof once", {skip: !url}, async t => {
   const {registeredMfaUsers} = await runtime();
   const {createPostgresPort} = await import("../internal/database/dist/postgres.js");
@@ -542,8 +561,17 @@ test("Clerk accepts only a session for the connected issuer, audience and origin
   }
   assert.equal(await verify(new Request(audience)), null);
   assert.equal(keys.mock.callCount(), 0);
-  assert.deepEqual(await verify(await request()), {provider: "clerk:" + issuer, subject: claims.sub,
+  const verified = await verify(await request());
+  assert.deepEqual(verified, {provider: "clerk:" + issuer, subject: claims.sub,
     sessionId: claims.sid, email: claims.email, expiresAt: new Date(claims.exp * 1000).toISOString()});
+  if (url) {
+    const {createPostgresPort} = await import("../internal/database/dist/postgres.js");
+    const port = createPostgresPort(url);
+    t.after(() => port.close());
+    const session = await new Auth(port).vendorSession(verified);
+    assert.equal(session.sessionId, claims.sid);
+    assert.equal(session.authenticatedAt, null);
+  }
   for (const change of [{iss: "https://elsewhere.example.test"}, {aud: undefined}, {aud: "another-api"},
     {azp: undefined}, {azp: "https://elsewhere.example.test"}, {exp: now - 1}, {nbf: now + 30},
     {exp: now + 3600}, {sts: "pending"}, {v: undefined}, {sid: undefined}, {email_verified: false}]) {

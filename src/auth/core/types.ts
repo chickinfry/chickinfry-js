@@ -43,7 +43,12 @@ export interface DeviceApproval {
 
 export interface IdentityProvider {
   readonly id: string;
-  verify(credential: unknown): Promise<{ readonly subject: string; readonly verifiedEmail: string }>;
+  verify(credential: unknown): Promise<{
+    readonly subject: string;
+    readonly verifiedEmail: string;
+    /** Authentication time asserted by the verified identity, in UTC as returned by Date.toISOString(). */
+    readonly authenticatedAt?: string | null;
+  }>;
 }
 
 export interface AuthUser {

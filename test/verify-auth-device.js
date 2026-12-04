@@ -17,7 +17,13 @@ test("device approval issues one session only after browser approval", {skip: !u
   let clock = Date.now();
   const auth = new Auth(port, [], () => clock, {}, {deviceVerificationBase: "https://app.example.test"});
   const email = randomUUID() + "@example.test";
-  const user = await auth.signup(email, password);
+  const user = await auth.signup(email, password, "", "browser");
+  const authenticatedAt = new Date(clock).toISOString();
+  const firstSession = await auth.session(user.credential, "browser");
+  clock += 30 * 60_000;
+  const approvingSession = await auth.session(user.credential, "browser");
+  assert.equal(approvingSession.authenticatedAt, authenticatedAt);
+  assert.ok(Date.parse(approvingSession.expiresAt) > Date.parse(firstSession.expiresAt));
 
   const caller = callerId();
   const started = await auth.startDeviceAuthorization({deviceName: "agent-runner"}, caller);
@@ -28,21 +34,24 @@ test("device approval issues one session only after browser approval", {skip: !u
   await rejected(auth.pollDeviceAuthorization(started.deviceCode), "authorization_pending", 400);
 
   // The browser approves with the code from the terminal.
-  const approved = await auth.approveDeviceAuthorization({id: user.userId}, started.userCode, caller);
+  const approved = await auth.approveDeviceAuthorization(approvingSession, started.userCode, caller);
   assert.equal(approved.status, "approved");
 
   clock += 5_000;
   const tokens = await auth.pollDeviceAuthorization(started.deviceCode);
-  assert.equal(tokens.userId, user.userId);
+  assert.equal(tokens.userId, user.id);
   assert.match(tokens.accessToken, /^[A-Za-z0-9_-]{43}$/);
   const session = await auth.session(tokens.accessToken);
-  assert.equal(session.id, user.userId);
+  assert.equal(session.id, user.id);
+  assert.equal(session.authenticatedAt, authenticatedAt);
+  const rotated = await auth.refresh(tokens.refreshToken);
+  assert.equal((await auth.session(rotated.accessToken)).authenticatedAt, authenticatedAt);
 
   // The device code is single use.
   await rejected(auth.pollDeviceAuthorization(started.deviceCode), "access_denied", 400);
 
   // Approval after exchange cannot revive the request.
-  await rejected(auth.approveDeviceAuthorization({id: user.userId}, started.userCode, callerId()), "device_code_used", 400);
+  await rejected(auth.approveDeviceAuthorization(approvingSession, started.userCode, callerId()), "device_code_used", 400);
 });
 
 test("code guesses without a client address are counted per signed-in person", {skip: !url, timeout: 120000}, async t => {
@@ -70,6 +79,7 @@ test("code guesses without a client address are counted per signed-in person", {
   await auth.approveDeviceAuthorization({id: victim.userId}, started.userCode);
   const tokens = await auth.pollDeviceAuthorization(started.deviceCode);
   assert.equal(tokens.userId, victim.userId);
+  assert.equal((await auth.session(tokens.accessToken)).authenticatedAt, null);
 });
 
 test("malformed device codes are refused before they spend the caller budget", {skip: !url, timeout: 120000}, async t => {
@@ -199,6 +209,8 @@ test("the generated host routes device operations without a project-side filter"
     protected: false, callerIp: callerId(), async invoke() { throw new Error("device operations must not reach project code"); },
   });
   assert.equal(tokens.user_id, session.id);
+  const browserSession = await auth.session(session.credential, "browser");
+  assert.equal((await auth.session(tokens.access_token)).authenticatedAt, browserSession.authenticatedAt);
 });
 
 test("an account without a password can approve a device sign-in", {skip: !url, timeout: 120000}, async t => {
@@ -206,10 +218,18 @@ test("an account without a password can approve a device sign-in", {skip: !url, 
   const port = createPostgresPort(url);
   t.after(async () => { await port.close(); });
   // The provider identity creates the account; it never sets a password.
-  const provider = {id: "github", async verify(credential) { return {subject: String(credential), verifiedEmail: String(credential)}; }};
+  const authenticatedAt = new Date(Date.now() - 600_000).toISOString();
+  let claim = authenticatedAt;
+  const provider = {id: "github", async verify(credential) {
+    return {subject: String(credential), verifiedEmail: String(credential), authenticatedAt: claim};
+  }};
   const auth = new Auth(port, [provider], Date.now, {}, {deviceVerificationBase: "https://app.example.test"});
   const email = randomUUID() + "@example.test";
   const account = await auth.signinIdentity("github", email);
+  assert.equal((await auth.session(account.accessToken)).authenticatedAt, authenticatedAt);
+  claim = authenticatedAt.slice(0, -1);
+  const ambiguous = await auth.signinIdentity("github", email);
+  assert.equal((await auth.session(ambiguous.accessToken)).authenticatedAt, null);
   const started = await auth.startDeviceAuthorization({}, callerId());
   await auth.approveDeviceAuthorization({id: account.userId}, started.userCode, callerId());
   const tokens = await auth.pollDeviceAuthorization(started.deviceCode);

@@ -142,7 +142,7 @@ test("realtime revalidation follows request policy for expiry, renewal and lock 
       for (const realtime of [false, true]) {
         let clock = now, locked = false;
         const row = {id, user_id: userId, token_hash: "a".repeat(64), transport, user_session_version: 1,
-          created_at: at(now - hour), first_login_at: at(now - hour), last_renewed_at: at(now - hour / 2),
+          authenticated_at: at(now - hour), created_at: at(now - hour), first_login_at: at(now - hour), last_renewed_at: at(now - hour / 2),
           expires_at: at(now + (scenario === "stored" || scenario === "access" ? -1 : hour)), revoked_at: null};
         const refresh = {id: "33333333-3333-4333-8333-333333333333", session_id: id, token_hash: "b".repeat(64),
           created_at: row.last_renewed_at, expires_at: at(now + (scenario === "stored" ? -1 : hour)), consumed_at: null};
@@ -172,6 +172,7 @@ test("realtime revalidation follows request policy for expiry, renewal and lock 
           else assert.deepEqual(writes, []);
         } else {
           const result = await request;
+          assert.equal(result.authenticatedAt, row.authenticated_at);
           assert.equal(result.expiresAt, transport === "browser" ? at(clock + hour) : at(now + hour / 2));
           if (transport === "browser") {
             assert.equal(writes.length, 1);

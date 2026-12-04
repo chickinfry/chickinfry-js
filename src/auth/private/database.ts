@@ -102,6 +102,7 @@ export const appAuthActionTokensTable = defineTable<AppAuthActionTokensRow>({
 
 export interface AppAuthDeviceRequestsRow {
   readonly approvedAt: string | null;
+  readonly authenticatedAt: string | null;
   readonly consumedAt: string | null;
   readonly createdAt: string;
   readonly deviceCodeHash: string;
@@ -116,6 +117,7 @@ export interface AppAuthDeviceRequestsRow {
 
 export interface AppAuthDeviceRequestsInsert {
   readonly approvedAt?: string | null;
+  readonly authenticatedAt?: string | null;
   readonly consumedAt?: string | null;
   readonly createdAt?: string;
   readonly deviceCodeHash: string;
@@ -130,6 +132,7 @@ export interface AppAuthDeviceRequestsInsert {
 
 export interface AppAuthDeviceRequestsUpdate {
   readonly approvedAt?: string | null;
+  readonly authenticatedAt?: string | null;
   readonly consumedAt?: string | null;
   readonly createdAt?: string;
   readonly deviceCodeHash?: string;
@@ -153,6 +156,11 @@ export const appAuthDeviceRequestsTable = defineTable<AppAuthDeviceRequestsRow>(
   columns: {
     approvedAt: {
       databaseName: "approved_at",
+      encode: (value) => encodeValue("timestamp", true, value),
+      decode: (value) => decodeValue("timestamp", true, value) as string | null,
+    },
+    authenticatedAt: {
+      databaseName: "authenticated_at",
       encode: (value) => encodeValue("timestamp", true, value),
       decode: (value) => decodeValue("timestamp", true, value) as string | null,
     },
@@ -209,6 +217,7 @@ export const appAuthDeviceRequestsTable = defineTable<AppAuthDeviceRequestsRow>(
   },
   constraints: {
     approvedAt: { unique: false, references: "" },
+    authenticatedAt: { unique: false, references: "" },
     consumedAt: { unique: false, references: "" },
     createdAt: { unique: false, references: "" },
     deviceCodeHash: { unique: true, references: "" },
@@ -599,6 +608,7 @@ export const appAuthRefreshTokensTable = defineTable<AppAuthRefreshTokensRow>({
 });
 
 export interface AppAuthSessionsRow {
+  readonly authenticatedAt: string | null;
   readonly createdAt: string;
   readonly expiresAt: string;
   readonly firstLoginAt: string | null;
@@ -612,6 +622,7 @@ export interface AppAuthSessionsRow {
 }
 
 export interface AppAuthSessionsInsert {
+  readonly authenticatedAt?: string | null;
   readonly createdAt?: string;
   readonly expiresAt: string;
   readonly firstLoginAt?: string | null;
@@ -625,6 +636,7 @@ export interface AppAuthSessionsInsert {
 }
 
 export interface AppAuthSessionsUpdate {
+  readonly authenticatedAt?: string | null;
   readonly createdAt?: string;
   readonly expiresAt?: string;
   readonly firstLoginAt?: string | null;
@@ -646,6 +658,11 @@ export const appAuthSessionsTable = defineTable<AppAuthSessionsRow>({
   primaryKey: ["id",],
   requiredInsertColumns: ["expiresAt","tokenHash","userId","userSessionVersion",],
   columns: {
+    authenticatedAt: {
+      databaseName: "authenticated_at",
+      encode: (value) => encodeValue("timestamp", true, value),
+      decode: (value) => decodeValue("timestamp", true, value) as string | null,
+    },
     createdAt: {
       databaseName: "created_at",
       encode: (value) => encodeValue("timestamp", false, value),
@@ -698,6 +715,7 @@ export const appAuthSessionsTable = defineTable<AppAuthSessionsRow>({
     },
   },
   constraints: {
+    authenticatedAt: { unique: false, references: "" },
     createdAt: { unique: false, references: "" },
     expiresAt: { unique: false, references: "" },
     firstLoginAt: { unique: false, references: "" },

@@ -486,7 +486,7 @@ export class Auth {
     if (rejection !== undefined) throw publicRejection(signupPolicy.creationRejectedCode, 422, rejection);
   }
 
-  async session(accessToken: string, transport: SessionTransport = "native"): Promise<{ id: string; email: string; sessionId: string; expiresAt: string; emailVerified: boolean }> {
+  async session(accessToken: string, transport: SessionTransport = "native"): Promise<{ id: string; email: string; sessionId: string; authenticatedAt: string | null; expiresAt: string; emailVerified: boolean }> {
     validateToken(accessToken);
     const result = await this.port.transaction(port => this.flows.commitSession(createStore(port), accessToken, transport));
     if (!result) throw new AuthError("invalid_token", 401);
@@ -567,12 +567,12 @@ export class Auth {
       if (created) await this.created(created);
     }
     if (Date.parse(identity.expiresAt) <= this.now()) throw new AuthError("invalid_token", 401);
-    return {id: user.id, email: user.email, sessionId: identity.sessionId, expiresAt: identity.expiresAt,
+    return {id: user.id, email: user.email, sessionId: identity.sessionId, authenticatedAt: null, expiresAt: identity.expiresAt,
       emailVerified: user.emailVerifiedAt !== null};
   }
 
   /** Revalidates an already authenticated connection; session IDs cannot establish a login. */
-  async revalidateSession(sessionId: string, userId: string, transport: SessionTransport = "native"): Promise<{ id: string; email: string; sessionId: string; expiresAt: string; emailVerified: boolean }> {
+  async revalidateSession(sessionId: string, userId: string, transport: SessionTransport = "native"): Promise<{ id: string; email: string; sessionId: string; authenticatedAt: string | null; expiresAt: string; emailVerified: boolean }> {
     const result = await this.port.transaction(port => this.flows.commitRevalidateSession(createStore(port), sessionId, userId, transport));
     if (!result) throw new AuthError("invalid_token", 401);
     return result;
@@ -599,7 +599,7 @@ export class Auth {
     return this.flows.describeDevice(code, callerIp, user?.id);
   }
 
-  async approveDeviceAuthorization(user: {id: string}, code: string, callerIp?: string) {
+  async approveDeviceAuthorization(user: {id: string; authenticatedAt?: string | null}, code: string, callerIp?: string) {
     return this.flows.approveDevice(user, code, callerIp);
   }
 

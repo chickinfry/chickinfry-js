@@ -34,6 +34,7 @@ export interface AppAuthRefreshTokensRow {
 }
 
 export interface AppAuthSessionsRow {
+  readonly authenticatedAt: string | null;
   readonly createdAt: string;
   readonly expiresAt: string;
   readonly firstLoginAt: string | null;
@@ -82,6 +83,7 @@ export interface AppAuthSignupRequestsRow {
 
 export interface AppAuthDeviceRequestsRow {
   readonly approvedAt: string | null;
+  readonly authenticatedAt: string | null;
   readonly consumedAt: string | null;
   readonly createdAt: string;
   readonly deviceCodeHash: string;
@@ -153,10 +155,10 @@ export interface Store {
   expiredRateLimits(cutoff: string, limit: number): Promise<AppAuthRateLimitsRow[]>;
   lockRateLimit(row: AppAuthRateLimitsRow, cutoff: string): Promise<AppAuthRateLimitsRow | undefined>;
   deleteRateLimit(key: RateKey): Promise<void>;
-  createDeviceRequest(values: Omit<AppAuthDeviceRequestsRow, "id" | "approvedAt" | "consumedAt" | "lastPolledAt">): Promise<AppAuthDeviceRequestsRow>;
+  createDeviceRequest(values: Omit<AppAuthDeviceRequestsRow, "id" | "approvedAt" | "authenticatedAt" | "consumedAt" | "lastPolledAt">): Promise<AppAuthDeviceRequestsRow>;
   deviceRequestByCodeHash(hash: string): Promise<AppAuthDeviceRequestsRow | undefined>;
   deviceRequestByUserCodeHash(hash: string): Promise<AppAuthDeviceRequestsRow | undefined>;
-  updatePendingDeviceRequest(id: string, at: string, values: Partial<Pick<AppAuthDeviceRequestsRow, "status" | "userId" | "approvedAt" | "consumedAt" | "lastPolledAt">>): Promise<AppAuthDeviceRequestsRow | undefined>;
+  updatePendingDeviceRequest(id: string, at: string, values: Partial<Pick<AppAuthDeviceRequestsRow, "status" | "userId" | "approvedAt" | "authenticatedAt" | "consumedAt" | "lastPolledAt">>): Promise<AppAuthDeviceRequestsRow | undefined>;
   updateApprovedDeviceRequest(id: string, at: string, values: Partial<Pick<AppAuthDeviceRequestsRow, "status" | "consumedAt">>): Promise<AppAuthDeviceRequestsRow | undefined>;
   deleteDeviceRequest(id: string): Promise<void>;
   expiredDeviceRequests(cutoff: string, limit: number): Promise<AppAuthDeviceRequestsRow[]>;

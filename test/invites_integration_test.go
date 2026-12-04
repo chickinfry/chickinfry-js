@@ -2,6 +2,9 @@ package invitations_test
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"maps"
 	"net/url"
@@ -17,6 +20,7 @@ import (
 
 	"github.com/chickinfry/chickinfry/adapters/database/postgresql"
 	"github.com/chickinfry/chickinfry/auth/migration"
+	"github.com/chickinfry/chickinfry/contract"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -86,11 +90,13 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 		t.Fatal("cannot connect to the disposable authentication database")
 	}
 	defer conn.Close(context.Background())
-	// Apply every feature the pinned generator ships, so a new step is never
-	// silently missing from this fixture.
+	// Recreate the applied ledger before the authentication-time upgrade.
 	features := slices.Sorted(maps.Keys(module.Features))
 	for _, feature := range features {
 		for _, step := range module.Features[feature] {
+			if step.Name == "authenticated_at" {
+				continue
+			}
 			tx, err := conn.Begin(t.Context())
 			if err != nil {
 				t.Fatal(err)
@@ -117,13 +123,6 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 			}
 		}
 	}
-	actual, err := migration.Inspect(t.Context(), conn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := migration.Compare(actual, module.Manifest); err != nil {
-		t.Fatal(err)
-	}
 	if err := conn.Close(t.Context()); err != nil {
 		t.Fatal("cannot close the authentication module setup connection")
 	}
@@ -135,6 +134,70 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 		t.Fatal("cannot parse the disposable authentication database address")
 	}
 	runtimeURL.Path = "/chik_runtime"
+	runtimeConnection := runtimeURL.String()
+	var legacyToken [32]byte
+	rand.Read(legacyToken[:])
+	legacyCredential := base64.RawURLEncoding.EncodeToString(legacyToken[:])
+	legacyHash := sha256.Sum256([]byte(legacyCredential))
+	var legacyRefreshToken [32]byte
+	rand.Read(legacyRefreshToken[:])
+	legacyRefreshHash := sha256.Sum256([]byte(base64.RawURLEncoding.EncodeToString(legacyRefreshToken[:])))
+	legacy, err := pgx.Connect(t.Context(), runtimeConnection)
+	if err != nil {
+		t.Fatal("cannot connect to the disposable upgrade database")
+	}
+	t.Cleanup(func() { legacy.Close(context.Background()) })
+	if _, err := legacy.Exec(t.Context(), `INSERT INTO app_auth_users(id,email)
+		VALUES ('11111111-1111-4111-8111-111111111111','upgrade@example.test')`); err != nil {
+		t.Fatal("cannot create the existing user")
+	}
+	if _, err := legacy.Exec(t.Context(), `INSERT INTO app_auth_sessions(id,user_id,token_hash,user_session_version,transport,expires_at)
+		VALUES ('22222222-2222-4222-8222-222222222222','11111111-1111-4111-8111-111111111111',$1,1,'native',now()+interval '1 hour')`,
+		hex.EncodeToString(legacyHash[:])); err != nil {
+		t.Fatal("cannot create the existing session")
+	}
+	if _, err := legacy.Exec(t.Context(), `INSERT INTO app_auth_refresh_tokens(session_id,token_hash,expires_at)
+		VALUES ('22222222-2222-4222-8222-222222222222',$1,now()+interval '1 hour')`,
+		hex.EncodeToString(legacyRefreshHash[:])); err != nil {
+		t.Fatal("cannot create the existing refresh token")
+	}
+	if _, err := legacy.Exec(t.Context(), `INSERT INTO app_auth_device_requests(device_code_hash,user_code_hash,status,user_id,expires_at,approved_at)
+		VALUES ('fixture-device','fixture-user','approved','11111111-1111-4111-8111-111111111111',now()+interval '1 hour',now())`); err != nil {
+		t.Fatal("cannot create the existing approved device request")
+	}
+	const ledgerRows = `SELECT jsonb_agg(to_jsonb(m) ORDER BY feature,version)::text FROM app_auth_migrations m WHERE name <> 'authenticated_at'`
+	var priorLedger, upgradedLedger string
+	if err := legacy.QueryRow(t.Context(), ledgerRows).Scan(&priorLedger); err != nil {
+		t.Fatal("cannot read the original authentication ledger")
+	}
+	auth := contract.Auth{Core: true, MFA: true, Methods: []string{contract.AuthMethodDevice, contract.AuthMethodEmailPassword}}
+	for _, database := range []string{runtimeConnection, connection} {
+		schema := contract.DatabaseSchema{}
+		plan, err := postgresql.PlanWithAuth(t.Context(), database, schema, auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes := plan.ReviewChanges()
+		if !plan.Changed || plan.Destructive || len(changes) != 2 ||
+			changes[0].Description != "Authentication migration core/2" ||
+			changes[1].Description != "Authentication migration device_authorization/2" {
+			t.Fatal("expected only the two additive authentication-time steps")
+		}
+		result, err := postgresql.ApplyWithAuth(t.Context(), database, schema, plan.Digest, auth)
+		if err != nil || !result.Applied {
+			t.Fatalf("authentication-time migration was not applied: %v", err)
+		}
+	}
+	if err := legacy.QueryRow(t.Context(), ledgerRows).Scan(&upgradedLedger); err != nil || upgradedLedger != priorLedger {
+		t.Fatal("authentication upgrade changed the existing ledger")
+	}
+	var preservedDevice bool
+	if err := legacy.QueryRow(t.Context(), `SELECT authenticated_at IS NULL FROM app_auth_device_requests WHERE device_code_hash='fixture-device'`).Scan(&preservedDevice); err != nil || !preservedDevice {
+		t.Fatal("existing device confirmation time did not remain unknown")
+	}
+	if replay, err := postgresql.PlanWithAuth(t.Context(), runtimeConnection, contract.DatabaseSchema{}, auth); err != nil || replay.Changed {
+		t.Fatalf("authentication-time migration did not converge: %v", err)
+	}
 	for _, script := range []string{
 		"verify-sessions.js", "verify-invites.js", "verify-postgres.js", "verify-signup-hook.js",
 		"verify-auth-email.js", "verify-auth-runtime.js", "verify-auth-device.js",
@@ -150,7 +213,8 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 			command.Dir = root
 			command.Env = append(os.Environ(),
 				"CHIK_TEST_DATABASE_URL="+connection,
-				"CHIK_TEST_RUNTIME_DATABASE_URL="+runtimeURL.String(),
+				"CHIK_TEST_RUNTIME_DATABASE_URL="+runtimeConnection,
+				"CHIK_TEST_LEGACY_AUTH_SESSION="+legacyCredential,
 				"CHIK_TEST_DATABASE_CA="+cert,
 				"CHIK_TEST_DATABASE_KEY="+key,
 				"CHIK_REQUIRE_URL_CORPUS=1",
