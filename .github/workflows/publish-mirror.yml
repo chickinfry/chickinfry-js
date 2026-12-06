@@ -3,7 +3,7 @@
   "on": {
     "push": {
       "tags": [
-        "v*"
+        "v0.5.0"
       ]
     }
   },
@@ -78,7 +78,7 @@
     },
     "publish": {
       "needs": "build",
-      "if": "github.repository == 'chickinfry/chickinfry-js'",
+      "if": "github.repository == 'chickinfry/chickinfry-js' && github.ref == 'refs/tags/v0.5.0'",
       "runs-on": "ubuntu-latest",
       "timeout-minutes": 15,
       "permissions": {
@@ -105,7 +105,8 @@
         {
           "uses": "actions/setup-node@820762786026740c76f36085b0efc47a31fe5020",
           "with": {
-            "node-version": "24.21.0"
+            "node-version": "24.21.0",
+            "registry-url": "https://registry.npmjs.org"
           }
         },
         {
@@ -114,6 +115,9 @@
         },
         {
           "name": "Publish only the scanned bytes with trusted publishing",
+          "env": {
+            "NODE_AUTH_TOKEN": "${{ secrets.NPM_FIRST_PUBLISH_TOKEN }}"
+          },
           "shell": "bash",
           "run": "set -euo pipefail\nset -- \"$RUNNER_TEMP\"/pack/*.tgz\n[ \"$#\" -eq 1 ] && [ -f \"$1\" ] && [ ! -L \"$1\" ] || { echo 'Expected exactly one tarball.' >&2; exit 1; }\nprintf '%s  %s\\n' \"$(cat \"$RUNNER_TEMP/expected.sha256\")\" \"$1\" | sha256sum --check --strict\n# --provenance makes npm refuse the upload itself unless this repository is\n# public, so an unattested release stops before the registry accepts it.\nnpm publish \"$1\" --ignore-scripts --provenance --registry=https://registry.npmjs.org/\necho \"TARBALL=$1\" >> \"$GITHUB_ENV\"\n"
         },
