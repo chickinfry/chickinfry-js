@@ -5,8 +5,12 @@ import {createRequire} from "node:module";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {fileURLToPath, pathToFileURL} from "node:url";
-import {createRealtimeClient, sessionRenewal} from "../dist/realtime/client.js";
+import {createRealtimeClient, sessionRenewal, type SubscribeOptions} from "../dist/realtime/client.js";
 import {BrowserHttpTransport, ClientError, OperationError, HttpTransport, MemoryStore, type SessionCredentials} from "../dist/http.js";
+
+function subscribe(transport: Parameters<typeof createRealtimeClient>[0], options?: SubscribeOptions) {
+  return createRealtimeClient(transport).subscribe(() => transport.invoke("orders.follow", {}), options);
+}
 
 const consumer = mkdtempSync(join(tmpdir(), "chickinfry-realtime-"));
 try {
@@ -39,10 +43,10 @@ class Socket {
 Reflect.set(globalThis,"WebSocket",Socket);
 try{
   for(const endpoint of [undefined,"invalid", "ws://example.test/realtime","wss://example.test/realtime",address+"?ticket=other",address+"#part",address.replace("/realtime","/other"),address.replace("33333333-3333-4333-8333-333333333333","r-33333333-3333-4333-8333-333333333333")]){
-    await assert.rejects(createRealtimeClient({invoke:async()=>({ticket,endpoint})}).subscribe("news"), error => error instanceof ClientError && error.code === "internal");
+    await assert.rejects(subscribe({invoke:async()=>({ticket,endpoint, channel: "news"})}), error => error instanceof ClientError && error.code === "internal");
   }
   assert.equal(connections.length,0);
-  const subscription=await createRealtimeClient({invoke:async()=>({ticket,endpoint:address})}).subscribe("news");
+  const subscription=await subscribe({invoke:async()=>({ticket,endpoint:address, channel: "news"})});
   assert.deepEqual(connections,[address+"?ticket="+ticket]);
   await subscription.unsubscribe();
   const originalFetch = globalThis.fetch;
@@ -51,10 +55,10 @@ try{
     const isolatedEndpoint = "wss://33333333-3333-4333-8333-333333333333.chickinfry.io/realtime";
     for (const transport of [new HttpTransport(isolatedOrigin), new BrowserHttpTransport(isolatedOrigin)]) {
       globalThis.fetch = async input => {
-        assert.equal(String(input), isolatedOrigin+"/realtime.ticket");
-        return Response.json({ticket, endpoint: isolatedEndpoint});
+        assert.equal(String(input), isolatedOrigin+"/orders.follow");
+        return Response.json({ticket, endpoint: isolatedEndpoint, channel: "news"});
       };
-      const isolated = await createRealtimeClient(transport).subscribe("news");
+      const isolated = await subscribe(transport);
       assert.equal(connections.at(-1), isolatedEndpoint+"?ticket="+ticket);
       await isolated.unsubscribe();
     }
@@ -67,26 +71,26 @@ try{
       [isolatedOrigin, address],
       [isolatedOrigin, isolatedEndpoint.replace(".io/", ".io.example.com/")],
     ]) {
-      globalThis.fetch = async () => Response.json({ticket, endpoint});
-      await assert.rejects(createRealtimeClient(new HttpTransport(issuer)).subscribe("news"),
+      globalThis.fetch = async () => Response.json({ticket, endpoint, channel: "news"});
+      await assert.rejects(subscribe(new HttpTransport(issuer)),
         error => error instanceof ClientError && error.code === "internal");
     }
-    await assert.rejects(createRealtimeClient({invoke:async()=>({ticket,endpoint:isolatedEndpoint})}).subscribe("news"),
+    await assert.rejects(subscribe({invoke:async()=>({ticket,endpoint:isolatedEndpoint, channel: "news"})}),
       error => error instanceof ClientError && error.code === "internal");
     assert.equal(connections.length, connectionCount);
 
     let requests = 0;
-    globalThis.fetch = async () => ++requests === 1 ? Response.json(null) : Response.json({ticket, endpoint: address});
-    await assert.rejects(createRealtimeClient(new HttpTransport("https://example.com")).subscribe("news"),
+    globalThis.fetch = async () => ++requests === 1 ? Response.json(null) : Response.json({ticket, endpoint: address, channel: "news"});
+    await assert.rejects(subscribe(new HttpTransport("https://example.com")),
       error => error instanceof ClientError && error.code === "internal");
     assert.equal(requests, 1, "A malformed ticket must fail without retrying.");
     for (const error of [new TypeError("Network unavailable."), new DOMException("Request timed out.", "TimeoutError")]) {
       let requests = 0;
       globalThis.fetch = async () => {
         if (++requests === 1) throw error;
-        return Response.json({ticket, endpoint: address});
+        return Response.json({ticket, endpoint: address, channel: "news"});
       };
-      const subscription = await createRealtimeClient(new HttpTransport("https://example.com")).subscribe("news");
+      const subscription = await subscribe(new HttpTransport("https://example.com"));
       try {
 
         assert.equal(requests, 2);
@@ -130,10 +134,10 @@ try {
   assert.equal(credentials.accessToken, "c".repeat(43));
   assert.equal(credentials.refreshToken, "d".repeat(43));
   const session = new MemoryStore(credentials);
-  globalThis.fetch = async () => Response.json({ticket, endpoint: address});
+  globalThis.fetch = async () => Response.json({ticket, endpoint: address, channel: "news"});
   Reflect.set(globalThis, "WebSocket", Socket);
   mock.timers.enable({apis: ["setTimeout"]});
-  const subscription = await createRealtimeClient(new HttpTransport("https://example.com").withSession(session)).subscribe("news");
+  const subscription = await subscribe(new HttpTransport("https://example.com").withSession(session));
   try {
 
     const closed = closedSockets;
@@ -190,7 +194,7 @@ async function scenario(body: (open: (onGap?: (gap: any) => Promise<void>, invok
   const owned: any[] = [];
   try {
     await body(async (onGap, invoke) => {
-      const raw: any = createRealtimeClient({invoke: invoke ?? (async () => ({ticket, endpoint: address}))}).subscribe("news", {onGap});
+      const raw: any = subscribe({invoke: invoke ?? (async () => ({ticket, endpoint: address, channel: "news"}))}, {onGap});
       const pending = Promise.resolve(raw);
       void pending.catch(() => undefined);
       await flush();
@@ -209,6 +213,34 @@ async function scenario(body: (open: (onGap?: (gap: any) => Promise<void>, invok
 }
 const events = (s: any): AsyncIterator<any> => (s.events ?? s)[Symbol.asyncIterator]();
 const reconnect = async (delay = 500) => { await flush(); mock.timers.tick(delay); await flush(); };
+
+await test("an operation reopens the same subscription and never replays its cursor into another channel", async () => scenario(async () => {
+  const input = {orderId: "order-1"};
+  const requests: unknown[] = [];
+  const transport = {async invoke(operation: string, value: unknown) {
+    requests.push({operation, value});
+    return {ticket, endpoint: address, channel: requests.length === 1 ? "news" : "other"};
+  }};
+  const pending = createRealtimeClient(transport).subscribe(() => transport.invoke("orders.follow", input));
+  void pending.catch(() => undefined);
+  await flush();
+  assert.equal(Peer.sockets.length, 1);
+  const first = Peer.sockets[0]!;
+  assert.equal(first.frames.find(frame => frame.type === "subscribe")?.channel, "news");
+  first.confirm();
+  const subscription = await pending;
+  try {
+    const next = events(subscription).next();
+    void next.catch(() => undefined);
+    first.close();
+    await reconnect();
+    await assert.rejects(next, code("data_loss"));
+    assert.deepEqual(requests, Array.from({length: 2}, () => ({operation: "orders.follow", value: input})));
+    assert.equal(Peer.sockets.length, 1);
+  } finally {
+    await subscription.unsubscribe();
+  }
+}));
 
 await test("reconnect backoff resets only after a matching ready confirmation", async () => scenario(async open => {
   await open();
@@ -264,7 +296,7 @@ await test("unsubscribe finishes during a pending ticket and discards its late c
   const gate = deferred(); let requests = 0;
   const subscription = await open(undefined, async () => {
     if (++requests > 1) await gate.promise;
-    return {ticket, endpoint: address};
+    return {ticket, endpoint: address, channel: "news"};
   });
   try {
     Peer.sockets.at(-1)!.close();
@@ -356,7 +388,7 @@ for (const reason of ["unsubscribe", "authorization"] as const) await test(`late
 
 await test("missing onGap fails the first connection with data_loss", async () => scenario(async () => {
   Peer.openingGap = true;
-  const result: any = createRealtimeClient({invoke: async () => ({ticket, endpoint: address})}).subscribe("news");
+  const result: any = subscribe({invoke: async () => ({ticket, endpoint: address, channel: "news"})});
   const failure = Promise.resolve(result).then(async s => { await s.ready; await s.unsubscribe(); });
   void failure.catch(() => undefined); await flush();
   await assert.rejects(failure, code("data_loss"));
@@ -368,7 +400,7 @@ await test("missing onGap fails a reconnect gap with data_loss", async () => sce
   await assert.rejects(iterator.next(), code("data_loss"));
   assert.equal((await iterator.next()).done, true);
 }));
-for (const [wire, expected] of [["unauthorized_channel", "permission_denied"], ["already_subscribed", "internal"]]) await test(`socket ${wire} has distinct ${expected} without HTTP status`, async () => scenario(async open => {
+for (const [wire, expected] of [["unauthenticated", "unauthenticated"], ["unauthorized_channel", "permission_denied"], ["already_subscribed", "internal"]]) await test(`socket ${wire} has distinct ${expected} without HTTP status`, async () => scenario(async open => {
   const s = await open(); Peer.sockets.at(-1)!.frame({type: "error", error: wire});
   await assert.rejects(events(s).next(), code(expected));
 }));
@@ -380,7 +412,7 @@ await test("callback preserves its original cause without exposing customer valu
 }));
 await test("409 after ready ends once with the actual OperationError and no retry", async () => scenario(async open => {
   let requests = 0; const failure = new OperationError("realtime_busy", 409);
-  const s = await open(undefined, async () => { if (++requests > 1) throw failure; return {ticket, endpoint: address}; });
+  const s = await open(undefined, async () => { if (++requests > 1) throw failure; return {ticket, endpoint: address, channel: "news"}; });
   const iterator = events(s); Peer.sockets.at(-1)!.close(); await reconnect();
   const next = iterator.next(); let caught: unknown;
   void next.catch(error => { caught = error; }); await flush();
@@ -406,7 +438,7 @@ await test("exclusive consumption rejects another iterator without opening a con
 await test("first gap completes callback and replay before subscribe resolves", async () => scenario(async () => {
   const gate = deferred(); let calls = 0; let resolved = false;
   Peer.openingGap = true;
-  const pending: any = createRealtimeClient({invoke: async () => ({ticket, endpoint: address})}).subscribe("news", {onGap: async () => { calls++; await gate.promise; }});
+  const pending: any = subscribe({invoke: async () => ({ticket, endpoint: address, channel: "news"})}, {onGap: async () => { calls++; await gate.promise; }});
   void Promise.resolve(pending).then(() => { resolved = true; });
   await flush(); assert.equal(calls, 1); assert.equal(resolved, false);
   gate.resolve(); await flush(); await reconnect();

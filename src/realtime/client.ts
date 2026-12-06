@@ -61,7 +61,7 @@ export interface RealtimeSubscription {
 }
 
 export interface RealtimeClient {
-  subscribe(channel: string, options?: SubscribeOptions): Promise<RealtimeSubscription>;
+  subscribe(open: () => Promise<unknown>, options?: SubscribeOptions): Promise<RealtimeSubscription>;
 }
 
 const ticketPattern = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
@@ -119,20 +119,21 @@ function scheduleRenewal(renewal: SessionRenewal, shared: SharedRenewal): void {
 export function createRealtimeClient(transport: RealtimeTransport): RealtimeClient {
   const renewal = sessionRenewal(transport);
   return {
-    async subscribe(channel, options) {
-      if (!validChannel(channel) || (options !== undefined && (typeof options !== "object" || options === null ||
+    async subscribe(open, options) {
+      if (typeof open !== "function" || (options !== undefined && (typeof options !== "object" || options === null ||
           Array.isArray(options) || Object.keys(options).some(key => key !== "onGap") ||
           (options.onGap !== undefined && typeof options.onGap !== "function")))) throw new ClientError("invalid_argument");
-      return subscribe(transport, channel, options?.onGap, renewal);
+      return subscribe(transport, open, options?.onGap, renewal);
     },
   };
 }
 
-async function subscribe(transport: Transport, channel: string, onGap: GapHandler | undefined, renewal: SessionRenewal | undefined): Promise<RealtimeSubscription> {
+async function subscribe(transport: Transport, open: () => Promise<unknown>, onGap: GapHandler | undefined, renewal: SessionRenewal | undefined): Promise<RealtimeSubscription> {
   const domain = endpointDomain(transport);
   const subscription = crypto.randomUUID();
   const queue: import("./protocol.js").RealtimeEventFrame[] = [];
   const pending = new Set<() => void>();
+  let channel: string;
   let socket: WebSocket | undefined;
   let disconnect: (() => void) | undefined;
   let cancelRetry: (() => void) | undefined;
@@ -305,7 +306,7 @@ async function subscribe(transport: Transport, channel: string, onGap: GapHandle
         return;
       }
       const codes: Record<string, ClientErrorCode> = {
-        unauthorized_channel: "permission_denied", already_subscribed: "internal",
+        unauthenticated: "unauthenticated", unauthorized_channel: "permission_denied", already_subscribed: "internal",
         too_many_channels: "resource_exhausted", replay_failed: "unavailable", realtime_unavailable: "unavailable",
       };
       stop(new ClientError(Object.hasOwn(codes, frame.error) ? codes[frame.error] : "unknown"));
@@ -325,10 +326,14 @@ async function subscribe(transport: Transport, channel: string, onGap: GapHandle
       let response: Record<string, unknown>;
       let endpoint: string;
       try {
-        response = await transport.invoke("realtime.ticket", {}) as Record<string, unknown>;
+        response = await open() as Record<string, unknown>;
         if (!active) return;
-        if (typeof response !== "object" || response === null || typeof response.ticket !== "string" || !ticketPattern.test(response.ticket)) throw new ClientError("internal");
+        if (typeof response !== "object" || response === null || typeof response.ticket !== "string" ||
+            !ticketPattern.test(response.ticket) || !validChannel(response.channel)) throw new ClientError("internal");
         endpoint = realtimeEndpoint(response.endpoint, domain);
+        // The cursor belongs to the originally authorized channel.
+        if (channel !== undefined && response.channel !== channel) return stop(new ClientError("data_loss"));
+        channel = response.channel;
       } catch (error) {
         if (!active) return;
         if (initialReady && error instanceof OperationError && error.status === 409) return stop(error);
