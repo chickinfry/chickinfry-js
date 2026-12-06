@@ -36,11 +36,20 @@ test("observation waits allow the customer gap callback to be released", async (
   let calls = 0;
   const events = {async *[Symbol.asyncIterator]() { await recover(); await new Promise(resolve => { finish = resolve; }); }};
   const subscription = {events, async unsubscribe() { finish?.(); }};
-  const sdk = {createClient: () => ({probe: {list: async () => {calls++; return {rows: []};}}, realtime: {subscribe: async (_channel, options) => {recover = options.onGap; return subscription;}}})};
+  const sdk = {createClient: () => ({probe: {
+    list: async () => {calls++; return {rows: []};},
+    subscribe: async (input, options) => {
+      assert.deepEqual(input, {});
+      recover = options.onGap;
+      return subscription;
+    },
+  }})};
   const runtime = {HttpTransport: class {}, BrowserHttpTransport: class {}, OperationError: class extends Error {}};
   const driver = new Driver(sdk, runtime);
   await driver.command("client.create", {clientRef: "client", origin: "http://127.0.0.1:1234", transport: "plain"});
-  await driver.command("realtime.start", {clientRef: "client", channel: "orders", transport: "plain", onGap: "hold", eventHandler: "normal"});
+  const args = {clientRef: "client", channel: "orders", transport: "plain", onGap: "hold", eventHandler: "normal"};
+  await assert.rejects(driver.command("realtime.start", {...args, channel: "invoices"}), /invalid_args/);
+  await driver.command("realtime.start", args);
   const observed = await driver.command("realtime.observe", {point: "gap-entered", timeoutMs: 1000});
   assert.equal(observed.facts.dbReads, 1);
   assert.equal(calls, 1);
@@ -51,7 +60,13 @@ test("observation waits allow the customer gap callback to be released", async (
 });
 
 test("customer failure reports concrete error and cause identities", async () => {
-  const sdk = {createClient: () => ({probe: {list: async () => ({rows: []})}, realtime: {subscribe: async (_channel, options) => {await options.onGap();}}})};
+  const sdk = {createClient: () => ({probe: {
+    list: async () => ({rows: []}),
+    subscribe: async (input, options) => {
+      assert.deepEqual(input, {});
+      await options.onGap();
+    },
+  }})};
   const runtime = {HttpTransport: class {}, OperationError: class extends Error {}};
   const driver = new Driver(sdk, runtime);
   await driver.command("client.create", {clientRef: "client", origin: "http://127.0.0.1:1234", transport: "plain"});

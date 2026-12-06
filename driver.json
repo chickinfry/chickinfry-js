@@ -1,7 +1,7 @@
 {
   "protocolVersion": 2,
   "driverVersion": "typescript-realtime-v1",
-  "driverCommit": "44c290d2f45a8455390b883ff1f394808de40f3e",
+  "driverCommit": "af05ce331ea6b3237a204ec1bee0238dd19efd74",
   "build": null,
   "executable": "",
   "run": {
@@ -14,7 +14,7 @@
     },
     {
       "path": "conformance/driver/main.mjs",
-      "sha256": "c97cca1e1cc942616646bb50f8b3ba1cc411185ba5b4350e9fdc0a199d9138c9"
+      "sha256": "d00cc27dad260a27f2da11c336dfb63b1db1d8ef377e2a0f2bdfec736f77310f"
     },
     {
       "path": "package-lock.json",
@@ -22,7 +22,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "793bb099a8788a031aa133fd6bc8ceb4628b59d159f5ebe308d629a44da50881"
+      "sha256": "bc5fb6cd0411d04fc8c4173234a37155a2dc8bced07184083293d4e6a662f199"
     },
     {
       "path": "src/auth/abuse-limits.ts",
@@ -42,7 +42,7 @@
     },
     {
       "path": "src/auth/core/flows.ts",
-      "sha256": "83374b7132f10dd5295b3b00ba430a800ff4f24b84bdd06390f1eac78be76204"
+      "sha256": "af849cf1d772f3f45a8c86ffa9604ec5bd6b022cb11785d5f83c00676e15d16e"
     },
     {
       "path": "src/auth/core/rules.ts",
@@ -50,11 +50,11 @@
     },
     {
       "path": "src/auth/core/store.ts",
-      "sha256": "dcbf85b5342396c12e3c79f7dcd0be9b45efaa64556bf1039d21e4611126a2e4"
+      "sha256": "ced72c6149a1e2444df166927fb67222a455074062123b30811d394a74a11651"
     },
     {
       "path": "src/auth/core/types.ts",
-      "sha256": "4140241ce8ddab7e0e3ce3ca27e65e82983fe675ee0d2f493f2654bfb5c5a8cb"
+      "sha256": "76f781d84a7cf82e63949cc3f1f69b7ed11cac5666cef23e66f5938c0db59948"
     },
     {
       "path": "src/auth/core/version.ts",
@@ -78,11 +78,11 @@
     },
     {
       "path": "src/auth/private/database-mfa.ts",
-      "sha256": "10662508b85614855be58cdbda8c932bcb19422792a5324e0b1d668f6bba8025"
+      "sha256": "ba566c19692287a8ccbd6c809d34f2f7682bc17b64a8110210b32ff779595703"
     },
     {
       "path": "src/auth/private/database.ts",
-      "sha256": "35b1bdb7275c2d6f0b28e0ece85172623f1396ff44d4300318cb295df5144b22"
+      "sha256": "2aaf21d716a33b1fe63b6dfdda44d0e5c57a47acf240d5768445fefb5196302d"
     },
     {
       "path": "src/auth/private/mail-issuance.ts",
@@ -94,11 +94,11 @@
     },
     {
       "path": "src/auth/router.ts",
-      "sha256": "db45d12b68493163b41d4b5f3b72ae496baf36f627b63d52be4fff7454cd78b8"
+      "sha256": "42bc5162e95406ad24dfca9dcd9dfdf429d8b8b33ba0755dff80ceac6310c4e5"
     },
     {
       "path": "src/auth/runtime.ts",
-      "sha256": "7f7139d6f144f8cf2fd0d65a15be1bc6099ad17e8d15bdf3d8f7d9f6c8b6b500"
+      "sha256": "f21e141649a81acfa26290b39d1cc857e3ef49049aeb37d4c5acf403c8e7e4b8"
     },
     {
       "path": "src/auth/signup-rate-limit.ts",
@@ -142,11 +142,11 @@
     },
     {
       "path": "src/orm.ts",
-      "sha256": "72eef9f98e90bd571f82d42a2c90a6baec1f8ee46d436a6b99521aa4321c9f97"
+      "sha256": "cc4734d9cca2253114d128c82a05f9afbcee88f9f6095811e7daa4532854c1a9"
     },
     {
       "path": "src/realtime/client.ts",
-      "sha256": "8927f1ce220a5606e82587bcd24f68313ae29f242714a34a042fcae5dadd6abf"
+      "sha256": "708e5fa633b2ac7f393fcb4b993ad4c8fb972fc738251741b3b7914772aff3c5"
     },
     {
       "path": "src/realtime/package.json",

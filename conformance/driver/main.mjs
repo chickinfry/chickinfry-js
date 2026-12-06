@@ -85,7 +85,7 @@ export class Driver {
 
   async start(args) {
     const entry = this.clients.get(args.clientRef);
-    if (!entry || entry.transport !== args.transport || this.running ||
+    if (!entry || entry.transport !== args.transport || args.channel !== "orders" || this.running ||
         !["hold", "absent", "fail", "cause"].includes(args.onGap) ||
         !["normal", "hold-a"].includes(args.eventHandler)) throw new Error("invalid_args");
     const options = args.onGap === "absent" ? undefined : {onGap: async () => {
@@ -108,7 +108,7 @@ export class Driver {
     this.running = (async () => {
       let phase = "subscribe";
       try {
-        this.subscription = await entry.client.realtime.subscribe(args.channel, options);
+        this.subscription = await entry.client.probe.subscribe({}, options);
         this.iterator = this.subscription.events[Symbol.asyncIterator]();
         this.mark("subscribed");
         phase = "events";

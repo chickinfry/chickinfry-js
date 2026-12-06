@@ -10,9 +10,9 @@ The auth-free realtime fixture uses `createClient` with `HttpTransport` or
 and assertions. The generated browser-session entrypoint is checked by the CLI
 generator tests separately.
 
-`main.mjs` calls only generated operations, `realtime.subscribe`, `events`, and
-`unsubscribe`. Its customer gap callback invokes the generated `probe.list`
-operation. It reports observations without reading the suite's expected values.
+`main.mjs` starts the subscription through the generated `probe.subscribe`
+operation and consumes its `events` and `unsubscribe` methods. Its customer
+gap callback invokes the generated `probe.list` operation. It reports observations without reading the suite's expected values.
 Observation waits remain concurrent with release and cancellation commands.
 
 `hooks.mjs` is an isolated Node module loader. It loads the pinned runtime source
