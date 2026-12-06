@@ -58,6 +58,25 @@ test("native auth.session exposes token-free session expiry", async () => {
     {id: user.id, email: user.email, session_id: user.sessionId, expires_at: user.expiresAt, email_verified: false});
 });
 
+test("browser transport distinguishes an absent project cookie from an empty value", () => {
+  const project = "01234567-89ab-4cde-8fab-0123456789ab";
+  const cookieName = `__Host-chik_session_${project}`;
+  const origins = new Set(["https://web.example.test"]);
+  for (const [cookie, hasCredential, credential] of [
+    [undefined, false, ""],
+    ["analytics=value", false, ""],
+    [`${cookieName}=`, true, ""],
+    [`${cookieName}=example`, true, "example"],
+  ]) {
+    const headers = new Headers({
+      "content-type": "application/json", "x-chik-browser": "1", origin: "https://web.example.test",
+    });
+    if (cookie !== undefined) headers.set("cookie", cookie);
+    const request = new Request("https://api.example.test/auth.session", {method: "POST", headers});
+    assert.deepEqual(browserRequest(request, project, origins), {cookieName, hasCredential, credential});
+  }
+});
+
 test("browser credential mixing rejects before authentication but unrelated cookies preserve bearer", () => {
   const project = "01234567-89ab-4cde-8fab-0123456789ab";
   const cookie = `__Host-chik_session_${project}`;

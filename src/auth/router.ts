@@ -147,7 +147,8 @@ export interface BrowserRequest {
 }
 
 /** Validates browser transport before any database or application effects. */
-export function browserRequest(request: Request, projectId: string, origins: ReadonlySet<string>): BrowserRequest | undefined {
+export function browserRequest(request: Request, projectId: string, origins: ReadonlySet<string>):
+  (BrowserRequest & {readonly hasCredential: boolean}) | undefined {
   const cookies = (request.headers.get("cookie") ?? "").split(";").map(item => item.trim());
   const marker = request.headers.get("x-chik-browser");
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId)) {
@@ -163,7 +164,7 @@ export function browserRequest(request: Request, projectId: string, origins: Rea
   if (request.method !== "POST" || request.headers.get("content-type")?.split(";", 1)[0] !== "application/json") {
     throw new AuthError("invalid_input", 400);
   }
-  return {cookieName, credential: matches[0]?.slice(cookieName.length + 1) ?? ""};
+  return {cookieName, hasCredential: matches.length > 0, credential: matches[0]?.slice(cookieName.length + 1) ?? ""};
 }
 
 export function browserCookie(name: string, value: string, maxAge: number): string {
