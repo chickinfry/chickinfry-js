@@ -72,7 +72,8 @@ export class Flows {
 
   async prepareSignin(email: string, password: string, callerIp?: string) {
     email = normalizeEmail(email);
-    validatePassword(password);
+    // Equivalent Better Auth inputs can be shorter before normalization.
+    validatePassword(password, 1);
     await this.rateLimit("signin", email);
     const user = await this.db.userByEmail(email);
     const matched = await verifyPassword(password, user?.passwordHash ?? null);

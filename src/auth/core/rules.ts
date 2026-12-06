@@ -208,7 +208,8 @@ export function normalizeEmail(value: string): string {
 }
 
 export function validatePassword(value: string, minimum = 8): void {
-  if (typeof value !== "string" || [...value].length < minimum || new TextEncoder().encode(value).byteLength > 1024) {
+  if (typeof value !== "string" || [...value].length < minimum
+    || new TextEncoder().encode(value).byteLength > 1024) {
     throw new AuthError("invalid_input", 400);
   }
 }
