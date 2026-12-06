@@ -22,6 +22,9 @@
     "./auth/runtime": "./dist/auth/host.js",
     "./logging": "./dist/logging.js"
   },
+  "react-native": {
+    "./dist/device-node.js": false
+  },
   "publishConfig": {
     "access": "public"
   },
