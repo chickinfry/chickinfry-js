@@ -14,7 +14,7 @@
     },
     {
       "path": "conformance/driver/main.mjs",
-      "sha256": "6564d2106cf836f8135cc70bbf60804b6ba92f426235eb92189380f2a68572a3"
+      "sha256": "fb2376a99771b7669faa8094fb9aad32c38e3b8accde411921ad5ae270ff7ec0"
     },
     {
       "path": "package-lock.json",
@@ -122,11 +122,11 @@
     },
     {
       "path": "src/device.ts",
-      "sha256": "c9add25cf67d70892550b792aaec467cbfbea5f26ffeb39861b0d0c55bc6905c"
+      "sha256": "5c3cf78575f3d75010bea9a278dfc7927efaf545630b8099993cd162931fec5f"
     },
     {
       "path": "src/http.ts",
-      "sha256": "1be2363e404a049e96c913e27ec3930a6a68c6c92791fab1b45bf9452e16ff38"
+      "sha256": "1ef64b8add7a71ea7e3c257ea02943e0ea7bccea409dd047a4e1c019db3d6af6"
     },
     {
       "path": "src/index.ts",

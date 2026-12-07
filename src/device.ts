@@ -489,7 +489,8 @@ export class Device {
     }
     const targeting = ["auth.verify_email", "auth.send_verification_email"].includes(operation);
     const omitted = targeting && input.email === undefined && input.attempt === undefined;
-    if (omitted && bundle.pending.length) throw new ClientError("invalid_argument");
+    const scopedSignup = this.owner[0] !== "";
+    if (omitted && (!scopedSignup || bundle.pending.length)) throw new ClientError("invalid_argument");
     const browserSession = bundle.session;
     if ((operation === "auth.signup" || omitted && bundle.attempts.length === 1) &&
         browserSession && !("refreshExpiresAt" in browserSession) &&
@@ -507,10 +508,10 @@ export class Device {
       }
     }
     const ticket = this.ticket(bundle, input);
-    const consumed = bundle.attempts.find(value => value.id === ticket.attempt);
+    const consumed = scopedSignup ? bundle.attempts.find(value => value.id === ticket.attempt) : undefined;
     ticket.storedAttempt = consumed !== undefined;
     ticket.email ??= consumed?.email;
-    if (operation === "auth.signup") {
+    if (scopedSignup && operation === "auth.signup") {
       const started = await this.update(ticket, (draft, same) => {
         if (!same) return false;
         draft.sequence = next(draft.sequence); draft.selections[this.screen] = draft.sequence;
@@ -552,10 +553,11 @@ export class Device {
       throw error;
     }
     if (operation === "auth.signup" && record(value) && value.accepted === true && uuid(value.attempt)) {
-      if (!ticket.email || !text(ticket.email, 320) || !ticket.sequence) throw new ClientError("internal", undefined, true);
+      if (scopedSignup && (!ticket.email || !text(ticket.email, 320) || !ticket.sequence)) throw new ClientError("internal", undefined, true);
       await this.update(ticket, (draft, same) => {
         if (!same) return false;
         draft.pending = draft.pending.filter(marker => marker !== ticket.marker);
+        if (!scopedSignup) return true;
         if (!draft.selections[this.screen] || BigInt(draft.selections[this.screen]) < BigInt(ticket.sequence!)) draft.selections[this.screen] = ticket.sequence!;
         draft.attempts.push({id: value.attempt as string, email: ticket.email!, screen: this.screen,
           sequence: ticket.sequence!, startedAt: ticket.startedAt});

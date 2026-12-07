@@ -65,7 +65,8 @@ if (process.argv[2]) {
     const transport = phase === "offline-empty" ? new HttpTransport(origin, scoped("screen-a", {persist: {dir: join(dir, "device")}})) :
       phase === "bearer-string" ? new HttpTransport(origin, session.access_token) :
       phase === "bearer-options" ? new HttpTransport(origin, {token: session.access_token, persist: {dir: join(dir, "ignored")}}) :
-      new HttpTransport(origin, requestedPhase.startsWith("default-") ? scoped() : phase === "late-disabled" ? {persist: false} : {persist: {dir: join(dir, "device")}});
+      new HttpTransport(origin, requestedPhase.startsWith("default-") ? scoped() : phase === "late-disabled" ? {persist: false} :
+        scoped("screen-a", {persist: {dir: join(dir, "device")}}));
     if (phase.startsWith("bearer-") || phase === "late-disabled") {
       Reflect.set(transport, scopeKey, Reflect.get(scoped(), scopeKey));
       if (phase === "late-disabled") {
@@ -597,11 +598,12 @@ if (process.argv[2]) {
       return Response.json({status: "ok"});
     };
     try {
-      const client = new HttpTransport(origin, {persist: {dir}});
+      const options = scoped("screen-a", {persist: {dir}});
+      const client = new HttpTransport(origin, options);
       await client.invoke("auth.signup", {email: "a@example.com"});
       const pending = client.invoke("auth.verify_email", {});
       await started.promise;
-      await new HttpTransport(origin, {persist: {dir}}).invoke("auth.logout", {});
+      await new HttpTransport(origin, options).invoke("auth.logout", {});
       response.resolve(Response.json(credential()));
       await pending;
       await assert.rejects(client.invoke("notes.list", {}), error => error instanceof ClientError && error.code === "unauthenticated" && error.status === undefined);
@@ -688,7 +690,7 @@ if (process.argv[2]) {
       return Response.json({user: session?.user_id});
     };
     try {
-      const options = {persist: {dir}};
+      const options = scoped("screen-a", {persist: {dir}});
       await new HttpTransport(origin, options).invoke("auth.signin", {});
       await new HttpTransport(origin, options).invoke("auth.signup", {email: "pending@example.com"});
       const file = join(dir, (await readdir(dir)).find(name => name.endsWith(".json"))!);
@@ -1023,7 +1025,7 @@ if (process.argv[2]) {
       return Response.json({ok: true});
     };
     try {
-      const client = new HttpTransport(origin, {persist: {dir}});
+      const client = new HttpTransport(origin, scoped("screen-a", {persist: {dir}}));
       await client.invoke("auth.signin", {});
       await client.invoke("auth.signup", {email: "a@example.com"});
       const verifying = client.invoke("auth.verify_email", {}); await started.promise;
@@ -1067,6 +1069,48 @@ if (process.argv[2]) {
       await client.invoke("auth.logout", {});
       await new HttpTransport(origin, {persist: {dir}}).invoke("auth.signin", {});
     } finally {globalThis.fetch = originalFetch; await rm(dir, {recursive: true});}
+  });
+
+  test("an unscoped verification installs its session after a legacy signup attempt expires", async context => {
+    const dir = await mkdtemp(join(tmpdir(), "device-legacy-signup-"));
+    const options = {persist: {dir}}, attempt = randomUUID(), now = Date.now();
+    const reached = deferred<void>(), release = deferred<Response>();
+    const session = credential();
+    let verifying: Promise<unknown> | undefined;
+    globalThis.fetch = async (url, init) => {
+      const operation = new URL(String(url)).pathname;
+      if (operation === "/auth.signin") return Response.json(session);
+      if (operation === "/auth.verify_email") {
+        reached.resolve();
+        assert.equal(JSON.parse(String(init?.body)).attempt, attempt);
+        return release.promise;
+      }
+      return Response.json({accepted: true});
+    };
+    try {
+      const client = new HttpTransport(origin, options);
+      await client.invoke("auth.signin", {});
+      const file = join(dir, (await readdir(dir)).find(name => name.endsWith(".json"))!);
+      const legacy = JSON.parse(await readFile(file, "utf8"));
+      delete legacy.session;
+      legacy.sequence = "1";
+      legacy.selections = {legacy: "1"};
+      legacy.attempts = [{id: attempt, email: "pending@example.com", screen: "legacy", sequence: "1", startedAt: now - 86_399_000}];
+      await writeFile(file, JSON.stringify(legacy));
+      verifying = new HttpTransport(origin, options).invoke("auth.verify_email", {attempt, code: "123456"});
+      await Promise.race([reached.promise, verifying]);
+      context.mock.method(Date, "now", () => now + 2_000);
+      await new HttpTransport(origin, options).invoke("auth.send_verification_email", {attempt});
+      assert.equal(JSON.parse(await readFile(file, "utf8")).attempts.length, 0);
+      release.resolve(Response.json(session));
+      await verifying;
+      assert.equal(JSON.parse(await readFile(file, "utf8")).session?.sessionId, session.session_id);
+    } finally {
+      release.resolve(Response.json(session));
+      await verifying?.catch(() => {});
+      globalThis.fetch = originalFetch;
+      await rm(dir, {recursive: true});
+    }
   });
 
   test("keeps concurrent signup screens usable after bounded local CAS retries", async () => {
@@ -1191,6 +1235,14 @@ if (process.argv[2]) {
       assert.equal(bind.call(transport, "project"), true);
       assert.equal(bind.call(transport, "project"), true);
       assert.throws(() => bind.call(transport, "other"), unavailable);
+    }
+  });
+
+  test("a project name alone does not enable signup persistence", () => {
+    const activate = Symbol.for("chickinfry.store.signup.v1");
+    for (const Transport of [HttpTransport, BrowserHttpTransport]) {
+      const transport = new Transport(origin);
+      assert.equal(Reflect.get(transport, activate).call(transport, "project"), false);
     }
   });
 

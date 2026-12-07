@@ -60,16 +60,9 @@ function prepareSignupDevice(
   const previous = signupProjects.get(transport);
   if (previous !== undefined && previous !== project) throw failure();
   const prepared = prepareDevice(transport, origin, configuration, browser);
-  if (!project) return prepared;
-  const scope = Symbol.for("chickinfry.store.scope.v1");
-  const entry = !browser && typeof process !== "undefined" ? process.argv?.[1] : undefined;
-  const app = entry && entry.length <= 256 ? entry : project;
-  const result = prepared.binding !== undefined ? prepared : createDevice(origin, {
-    persist: prepared.persist,
-    [scope]: {appId: app, projectId: project, origin, screen: "default"},
-  }, browser, undefined, prepared);
+  if (!project || prepared.binding === undefined) return prepared;
   signupProjects.set(transport, project);
-  return result;
+  return prepared;
 }
 
 function canInvokeWithoutSession(store: SessionStore, operation: string, publicOperation: boolean): boolean {
@@ -138,7 +131,7 @@ export class HttpTransport implements Transport {
     if (this.token !== undefined || this.sessionStore) return false;
     this.configuration = prepareSignupDevice(this, this.origin, this.configuration, project, false);
     this.device = this.configuration.device;
-    return this.device !== undefined;
+    return this.configuration.binding !== undefined && this.device !== undefined;
   }
 
   invoke(operation: string, input: Readonly<Record<string, unknown>>): Promise<unknown> {
@@ -414,7 +407,7 @@ export class BrowserHttpTransport implements Transport {
   [signupDevice](project: string): boolean {
     this.configuration = prepareSignupDevice(this, this.origin, this.configuration, project, true);
     this.device = this.configuration.device;
-    return this.device !== undefined;
+    return this.configuration.binding !== undefined && this.device !== undefined;
   }
 
   invoke(operation: string, input: Readonly<Record<string, unknown>>): Promise<unknown> {

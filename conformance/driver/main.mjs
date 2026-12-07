@@ -215,17 +215,19 @@ export class Driver {
 
   async signupDeviceCommand(command, args) {
     if (command === "client.create") {
-      if (this.clients.has(args.clientRef) || args.deviceDir !== join(process.cwd(), "signup-device"))
+      if (this.clients.has(args.clientRef) ||
+          (args.deviceDir !== undefined && args.deviceDir !== join(process.cwd(), "signup-device")))
         throw new Error("invalid_args");
       const origin = new URL(args.origin);
       if (origin.protocol !== "http:" || origin.hostname !== "127.0.0.1" ||
           origin.origin !== args.origin) throw new Error("invalid_args");
       const {createClient} = await (this.signupSDK ?? this.sessionSDK)();
       const before = this.httpRequests;
-      const transport = new this.runtime.HttpTransport(origin.origin, {
+      const options = args.deviceDir === undefined ? {timeout: args.requestTimeoutMs} : {
         persist: {dir: args.deviceDir}, timeout: args.requestTimeoutMs,
         [Symbol.for("chickinfry.store.scope.v1")]: {appId: "conformance", projectId: "conformance", origin: origin.origin, screen: "default"},
-      });
+      };
+      const transport = new this.runtime.HttpTransport(origin.origin, options);
       this.clients.set(args.clientRef, {client: createClient(transport), origin: origin.origin, dir: args.deviceDir});
       return {clientRef: args.clientRef, constructorNetworkRequests: this.httpRequests - before};
     }
@@ -248,6 +250,7 @@ export class Driver {
       return {output, credentialRefs: {}, httpStatus: this.httpStatus};
     }
     if (command !== "signup.store.read" && command !== "signup.store.expire") throw new Error("unimplemented");
+    if (entry.dir === undefined) throw new Error("invalid_reference");
     const {openStore} = await import("../../src/device-node.ts");
     const disk = await openStore(["conformance", "conformance", entry.origin], entry.dir, entry.dir);
     const raw = await disk.read();
@@ -392,7 +395,8 @@ async function main() {
       process.stdout.write(JSON.stringify({id: request.id, result, error: null}) + "\n");
     }, error => {
       if (["C-11", "C-12"].includes(request.args.caseId) &&
-          (error instanceof runtime.ClientError || error instanceof runtime.OperationError)) {
+          (error instanceof runtime.ClientError || error instanceof runtime.OperationError ||
+            (error instanceof Error && error.code === "invalid_argument"))) {
         const failure = {kind: "sdk", code: error.code, httpStatus: error.status ?? null, outcomeUnknown: error.outcomeUnknown ?? false, rawTransportDetails: false};
         process.stdout.write(JSON.stringify({id: request.id, result: null, error: failure}) + "\n");
         return;
