@@ -129,12 +129,13 @@ the working directory at construction; empty directories are rejected.
 
 Browsers store pending attempts and server-confirmed, noncredential session
 metadata in the app origin's localStorage. Passwords, verification codes, access
-and refresh tokens, and HttpOnly cookie contents are never stored there. Each
-signup screen retains its own attempt; another tab's latest attempt is not used.
-Attempts are retained for at most 24 hours from the original request start, with
-up to three persisted attempts per app and API project. Verification removes
-attempts for the same email, and logout removes the current app's sessions and
-pending attempts. Browser storage is accessible to scripts on that origin and
+and refresh tokens, and HttpOnly cookie contents are never stored there. An
+omitted verification target resolves only if the current app, origin, and API
+project have exactly one live signup attempt. Multiple live attempts require an
+explicit target. Attempts are retained for at most 24 hours from the original
+request start, with up to three persisted attempts per app and API project.
+Verification removes attempts for the same email. Switching users and signing
+out clear the previous scope's pending attempts. Browser storage is accessible to scripts on that origin and
 can be blocked, evicted, or cleared. Web Locks coordinate device writes when
 available; without them, one localStorage write is atomic but the full
 read/compare/write sequence is not guaranteed across tabs. Cookie response

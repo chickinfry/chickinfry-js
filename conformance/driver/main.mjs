@@ -144,6 +144,11 @@ export class Driver {
   }
 
   async command(command, args) {
+    if (command === "handshake" && args.requiredCapabilities?.includes("signup.device") && this.sessionSDK) {
+      if (!args.protocolVersions?.includes(2)) throw new Error("protocol_mismatch");
+      return {protocolVersion: 2, driverVersion, capabilities: ["client.create", "client.call", "signup.device"]};
+    }
+    if (args.caseId === "C-11" && this.sessionSDK) return this.signupDeviceCommand(command, args);
     if (command === "handshake" && args.requiredCapabilities?.includes("session.store") && this.sessionSDK) {
       if (!args.protocolVersions?.includes(2)) throw new Error("protocol_mismatch");
       return {protocolVersion: 2, driverVersion, capabilities: ["client.create", "client.call", "session.store"]};
@@ -208,6 +213,54 @@ export class Driver {
     return {accepted: true};
   }
 
+  async signupDeviceCommand(command, args) {
+    if (command === "client.create") {
+      if (this.clients.has(args.clientRef) || args.deviceDir !== join(process.cwd(), "signup-device"))
+        throw new Error("invalid_args");
+      const origin = new URL(args.origin);
+      if (origin.protocol !== "http:" || origin.hostname !== "127.0.0.1" ||
+          origin.origin !== args.origin) throw new Error("invalid_args");
+      const {createClient} = await (this.signupSDK ?? this.sessionSDK)();
+      const before = this.httpRequests;
+      const transport = new this.runtime.HttpTransport(origin.origin, {
+        persist: {dir: args.deviceDir}, timeout: args.requestTimeoutMs,
+        [Symbol.for("chickinfry.store.scope.v1")]: {appId: "conformance", projectId: "conformance", origin: origin.origin, screen: "default"},
+      });
+      this.clients.set(args.clientRef, {client: createClient(transport), origin: origin.origin, dir: args.deviceDir});
+      return {clientRef: args.clientRef, constructorNetworkRequests: this.httpRequests - before};
+    }
+    const entry = this.clients.get(args.clientRef);
+    if (!entry) throw new Error("invalid_reference");
+    if (command === "client.call") {
+      this.httpStatus = null;
+      let output;
+      switch (args.operation) {
+        case "auth.signup": output = await entry.client.auth.signup(args.input); break;
+        case "auth.send_verification_email": output = await entry.client.auth.sendVerificationEmail(args.input); break;
+        case "auth.verify_email": {
+          const {emailVerified} = await entry.client.auth.verifyEmail(args.input);
+          output = {email_verified: emailVerified};
+          break;
+        }
+        case "auth.logout": output = await entry.client.auth.logout(args.input); break;
+        default: throw new Error("unimplemented");
+      }
+      return {output, credentialRefs: {}, httpStatus: this.httpStatus};
+    }
+    if (command !== "signup.store.read" && command !== "signup.store.expire") throw new Error("unimplemented");
+    const {openStore} = await import("../../src/device-node.ts");
+    const disk = await openStore(["conformance", "conformance", entry.origin], entry.dir, entry.dir);
+    const raw = await disk.read();
+    if (raw === null) return {attempts: 0};
+    const state = JSON.parse(raw);
+    if (command === "signup.store.expire") {
+      if (state.attempts.length !== 1) throw new Error("invalid_args");
+      state.attempts[0].startedAt -= 86_400_000;
+      if (!await disk.swap(raw, JSON.stringify(state))) throw new Error("driver_failed");
+    }
+    return {attempts: state.attempts.length};
+  }
+
   async sessionCommand(command, args) {
     const store = this.stores.get(args.storeRef);
     switch (command) {
@@ -223,7 +276,13 @@ export class Driver {
         if (!store || this.clients.has(args.clientRef) || store.origin !== args.origin) throw new Error("invalid_args");
         const {createClient} = await this.sessionSDK();
         const before = this.httpRequests;
-        const transport = new this.runtime.HttpTransport(store.origin, {persist: {dir: store.dir}, timeout: args.requestTimeoutMs});
+        const transport = new this.runtime.HttpTransport(store.origin, {
+          persist: {dir: store.dir},
+          timeout: args.requestTimeoutMs,
+          [Symbol.for("chickinfry.store.scope.v1")]: {
+            appId: "conformance", projectId: "conformance", origin: store.origin, screen: "default",
+          },
+        });
         this.clients.set(args.clientRef, {client: createClient(transport)});
         return {clientRef: args.clientRef, constructorNetworkRequests: this.httpRequests - before};
       }
@@ -253,7 +312,7 @@ export class Driver {
       case "session.store.read": {
         if (!store || args.includeTrace === true) throw new Error("invalid_args");
         const {openStore} = await import("../../src/device-node.ts");
-        const disk = await openStore(["", "", store.origin], store.dir, store.dir);
+        const disk = await openStore(["conformance", "conformance", store.origin], store.dir, store.dir);
         const raw = await disk.read();
         if (raw === null) return {present: false, revision: 0, accessRef: null, refreshRef: null};
         const {session, revision} = JSON.parse(raw);
@@ -292,7 +351,9 @@ export function observeSockets(driver) {
 async function main() {
   const options = new Map();
   for (let index = 2; index < process.argv.length; index += 2) options.set(process.argv[index], process.argv[index + 1]);
-  if (options.size !== 2 || !options.has("--plain-sdk") || !options.has("--auth-sdk")) throw new Error("invalid_args");
+  if (!options.has("--plain-sdk") || !options.has("--auth-sdk") ||
+      (options.size !== 2 && (options.size !== 3 || !options.has("--required-auth-sdk"))))
+    throw new Error("invalid_args");
   // Credentials arrive only on fd 3; RT-DX-01 uses its anonymous fixture.
   const bootstrap = readFileSync(3, "utf8");
   closeSync(3);
@@ -305,10 +366,14 @@ async function main() {
   install(fileURLToPath(new URL("../../", import.meta.url)), {
     "chickinfry-client-plain": options.get("--plain-sdk"),
     "chickinfry-client-auth": options.get("--auth-sdk"),
+    ...(options.has("--required-auth-sdk") ? {
+      "chickinfry-client-required-auth": options.get("--required-auth-sdk"),
+    } : {}),
   });
   const sdk = await import("chickinfry-client-plain");
   const runtime = await import("@chickinfry/chickinfry");
   const driver = new Driver(sdk, runtime, () => import("chickinfry-client-auth"), credentials);
+  if (options.has("--required-auth-sdk")) driver.signupSDK = () => import("chickinfry-client-required-auth");
   globalThis[hookKey] = driver.hook;
   observeSockets(driver);
   const seen = new Set();
@@ -326,7 +391,8 @@ async function main() {
     const work = driver.command(request.command, request.args).then(result => {
       process.stdout.write(JSON.stringify({id: request.id, result, error: null}) + "\n");
     }, error => {
-      if (request.args.caseId === "C-12" && (error instanceof runtime.ClientError || error instanceof runtime.OperationError)) {
+      if (["C-11", "C-12"].includes(request.args.caseId) &&
+          (error instanceof runtime.ClientError || error instanceof runtime.OperationError)) {
         const failure = {kind: "sdk", code: error.code, httpStatus: error.status ?? null, outcomeUnknown: error.outcomeUnknown ?? false, rawTransportDetails: false};
         process.stdout.write(JSON.stringify({id: request.id, result: null, error: failure}) + "\n");
         return;

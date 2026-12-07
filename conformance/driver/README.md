@@ -1,9 +1,11 @@
 # TypeScript realtime conformance driver
 
 This private Node entrypoint implements protocol 2 and `realtime-v1` for the
-RT-DX-01 diagnostic in the shared `sdk-realtime` profile. It is a driver skeleton:
-the 13 base SDK cases are explicitly unimplemented and belong to a language-core
-follow-up PR. It consumes the product-generated plain/auth SDK
+RT-DX-01 diagnostic in the shared `sdk-realtime` profile. It also supports the
+C-11 device signup restart variant in the separate `data-signup-restart`
+bundle. The device signup fixture shares the runner's directory across
+independent processes and uses the generated required-auth SDK. Cases outside
+these supported driver paths remain unimplemented. The driver consumes the product-generated SDK
 paths supplied by the coordinator and reads credential records only from fd 3.
 The auth-free realtime fixture uses `createClient` with `HttpTransport` or
 `BrowserHttpTransport`; the shared runner selects the transport and owns faults

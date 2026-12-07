@@ -369,7 +369,7 @@ if (process.argv[2]) {
     } finally { globalThis.fetch = originalFetch; await chmod(dir, 0o700); await rm(dir, {recursive: true}); }
   });
 
-  test("restores only the current browser screen without storing credentials", async () => {
+  test("restores one pending browser attempt and rejects two before sending", async () => {
     const values = new Map<string, string>();
     const storage = {getItem: (key: string) => values.get(key) ?? null,
       setItem: (key: string, value: string) => { values.set(key, value); }};
@@ -386,13 +386,204 @@ if (process.argv[2]) {
     };
     try {
       await new BrowserHttpTransport(origin, scoped("a")).invoke("auth.signup", {email: "a@example.com", password: randomUUID()});
-      await new BrowserHttpTransport(origin, scoped("b")).invoke("auth.signup", {email: "b@example.com", password: randomUUID()});
-      await new BrowserHttpTransport(origin, scoped("a")).invoke("auth.send_verification_email", {});
       await new BrowserHttpTransport(origin, scoped("b")).invoke("auth.send_verification_email", {});
-      assert.ok(sent.length === 2 && sent.every(Boolean));
+      await new BrowserHttpTransport(origin, scoped("a")).invoke("auth.signup", {email: "b@example.com", password: randomUUID()});
+      const client = new BrowserHttpTransport(origin, scoped("a"));
+      await assert.rejects(client.invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
+      await assert.rejects(client.invoke("auth.verify_email", {code: "123456"}), {code: "invalid_argument"});
+      assert.deepEqual(sent, [true]);
       const text = [...values.values()].join("");
       assert.ok(!/password|refreshToken|accessToken|cookie/i.test(text));
     } finally { globalThis.fetch = originalFetch; Reflect.deleteProperty(globalThis, "localStorage"); }
+  });
+
+  test("installs an explicitly confirmed session and clears prior attempts on account switch", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "signup-switch-"));
+    const first = credential(), second = credential();
+    let business = 0;
+    globalThis.fetch = async (url, init) => {
+      const operation = new URL(String(url)).pathname;
+      if (operation === "/auth.verify_email") return Response.json(first);
+      if (operation === "/auth.signup") return Response.json({accepted: true, attempt: randomUUID()});
+      if (operation === "/auth.signin") return Response.json(second);
+      if (operation === "/probe.echo") {
+        business++;
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + first.access_token);
+        return Response.json({ok: true});
+      }
+      throw new Error("An ambiguous or missing target reached the peer");
+    };
+    try {
+      const create = () => new HttpTransport(origin, scoped("signup", {persist: {dir}}));
+      const client = create();
+      await client.invokePublic("auth.verify_email", {attempt: randomUUID(), code: "123456"});
+      await client.invoke("probe.echo", {});
+      assert.equal(business, 1);
+      await client.invoke("auth.signup", {email: "pending@example.test"});
+      await create().invoke("auth.signin", {email: "other@example.test"});
+      await assert.rejects(create().invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
+    } finally {globalThis.fetch = originalFetch; await rm(dir, {recursive: true});}
+  });
+
+  test("does not recover an earlier user's attempt after the session expires and another user signs in", async context => {
+    const dir = await mkdtemp(join(tmpdir(), "signup-expired-switch-"));
+    const now = Date.now();
+    const first = {...credential(), expires_at: new Date(now + 9_000).toISOString(), refresh_expires_at: new Date(now + 10_000).toISOString()};
+    const second = credential();
+    let signins = 0;
+    let resend = 0;
+    globalThis.fetch = async url => {
+      const operation = new URL(String(url)).pathname;
+      if (operation === "/auth.signin") return Response.json(signins++ === 0 ? first : second);
+      if (operation === "/auth.signup") return Response.json({accepted: true, attempt: randomUUID()});
+      if (operation === "/auth.send_verification_email") resend++;
+      return Response.json({accepted: true});
+    };
+    try {
+      const reopen = () => new HttpTransport(origin, scoped("signup", {persist: {dir}}));
+      await reopen().invoke("auth.signin", {});
+      await reopen().invoke("auth.signup", {email: "pending@example.com"});
+      context.mock.method(Date, "now", () => now + 10_001);
+      await reopen().invoke("auth.signin", {});
+      await assert.rejects(reopen().invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
+      assert.equal(resend, 0);
+    } finally { globalThis.fetch = originalFetch; await rm(dir, {recursive: true}); }
+  });
+
+  test("clears pending attempts when refresh is rejected before an account switch", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "signup-rejected-refresh-"));
+    const first = credential(), second = credential();
+    let signins = 0, resends = 0;
+    globalThis.fetch = async url => {
+      const operation = new URL(String(url)).pathname;
+      if (operation === "/auth.signin") return Response.json(signins++ === 0 ? first : second);
+      if (operation === "/auth.signup") return Response.json({accepted: true, attempt: randomUUID()});
+      if (operation === "/auth.refresh") return Response.json({error: "unauthenticated"}, {status: 401});
+      if (operation === "/auth.send_verification_email") resends++;
+      return Response.json({accepted: true});
+    };
+    try {
+      const client = new HttpTransport(origin, scoped("signup", {persist: {dir}}));
+      await client.invoke("auth.signin", {});
+      await client.invoke("auth.signup", {email: "pending@example.com"});
+      await assert.rejects(client.invoke("auth.refresh", {refresh_token: first.refresh_token}), {status: 401});
+      await client.invoke("auth.signin", {});
+      await assert.rejects(client.invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
+      assert.equal(resends, 0);
+    } finally {globalThis.fetch = originalFetch; await rm(dir, {recursive: true});}
+  });
+
+  test("keeps a pending signup when the browser cookie was extended by the server", async context => {
+    const now = Date.now();
+    const session = {id: randomUUID(), session_id: randomUUID(), email: "signedin@example.com",
+      expires_at: new Date(now + 10_000).toISOString()};
+    let resends = 0;
+    let protectedCalls = 0;
+    let expiresAt = session.expires_at;
+    globalThis.fetch = async url => {
+      const operation = new URL(String(url)).pathname;
+      if (operation === "/auth.signin" || operation === "/auth.session") return Response.json({...session, expires_at: expiresAt});
+      if (operation === "/auth.signup") return Response.json({accepted: true, attempt: randomUUID()});
+      if (operation === "/auth.send_verification_email") resends++;
+      if (operation === "/notes.list") {
+        protectedCalls++;
+        expiresAt = new Date(now + 60_000).toISOString();
+      }
+      return Response.json({accepted: true});
+    };
+    try {
+      const client = new BrowserHttpTransport(origin, scoped("signup", {persist: false}));
+      await client.invoke("auth.signin", {});
+      await client.invoke("auth.signup", {email: "pending@example.com"});
+      await client.invoke("notes.list", {});
+      context.mock.method(Date, "now", () => now + 10_001);
+      await client.invoke("auth.send_verification_email", {});
+      assert.equal(resends, 1);
+      await client.invoke("notes.list", {});
+      assert.equal(protectedCalls, 2);
+      assert.deepEqual(await client.invoke("auth.session", {}), {...session, expires_at: expiresAt});
+    } finally {globalThis.fetch = originalFetch;}
+  });
+
+  for (const previousAttempts of [0, 1, 3]) test(
+    `a new signup survives an expired browser cookie with ${previousAttempts} previous attempts`, async context => {
+    const now = Date.now(), values = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {configurable: true, value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {values.set(key, value);},
+    }});
+    const session = {id: randomUUID(), session_id: randomUUID(), email: "signedin@example.com",
+      expires_at: new Date(now + 10_000).toISOString()};
+    let attempt = "", resent: string | undefined;
+    let expired = false, failSignup = false, sessionRequests = 0;
+    globalThis.fetch = async (url, init) => {
+      const operation = new URL(String(url)).pathname;
+      if (operation === "/auth.signin") return Response.json(session);
+      if (operation === "/auth.session") {
+        sessionRequests++;
+        return expired ? Response.json({error: "invalid_token"}, {status: 401}) : Response.json(session);
+      }
+      if (operation === "/auth.signup") {
+        if (failSignup) return Response.json({error: "unavailable"}, {status: 503});
+        return Response.json({accepted: true, attempt: attempt = randomUUID()});
+      }
+      if (operation === "/auth.send_verification_email") resent = JSON.parse(String(init?.body)).attempt;
+      return Response.json({accepted: true});
+    };
+    try {
+      const open = () => new BrowserHttpTransport(origin, scoped("signup"));
+      const client = open();
+      await client.invoke("auth.signin", {});
+      for (let index = 0; index < previousAttempts; index++) {
+        await client.invoke("auth.signup", {email: `pending-${index}@example.com`});
+      }
+      if (previousAttempts === 1) {
+        failSignup = true;
+        await assert.rejects(client.invoke("auth.signup", {email: "unavailable@example.com"}), {status: 503});
+        failSignup = false;
+      }
+      expired = true;
+      context.mock.method(Date, "now", () => now + 10_001);
+      const before = sessionRequests;
+      await assert.rejects(open().invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
+      assert.equal(sessionRequests, before);
+      await open().invoke("auth.signup", {email: "new@example.com"});
+      await open().invoke("auth.send_verification_email", {});
+      assert.equal(resent, attempt);
+      assert.equal(sessionRequests, before + 1);
+    } finally {globalThis.fetch = originalFetch; Reflect.deleteProperty(globalThis, "localStorage");}
+  });
+
+  test("a previously logged-out tab can use a newer cookie session past the cached expiry", async context => {
+    const now = Date.now(), values = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", {configurable: true, value: {
+      getItem: (key: string) => values.get(key) ?? null,
+      setItem: (key: string, value: string) => {values.set(key, value);},
+    }});
+    let protectedCalls = 0;
+    let session = {id: randomUUID(), session_id: randomUUID(), email: "signedin@example.com",
+      expires_at: new Date(now + 10_000).toISOString()};
+    globalThis.fetch = async url => {
+      const operation = new URL(String(url)).pathname;
+      if (operation === "/auth.signin" || operation === "/auth.session") return Response.json(session);
+      if (operation === "/notes.list") {
+        protectedCalls++;
+        session = {...session, expires_at: new Date(now + 60_000).toISOString()};
+      }
+      return Response.json({ok: true});
+    };
+    try {
+      const first = new BrowserHttpTransport(origin, scoped("a"));
+      const second = new BrowserHttpTransport(origin, scoped("b"));
+      await first.invoke("auth.signin", {});
+      await first.invoke("auth.logout", {});
+      session = {...session, session_id: randomUUID()};
+      await second.invoke("auth.signin", {});
+      await second.invoke("notes.list", {});
+      context.mock.method(Date, "now", () => now + 10_001);
+      await first.invoke("notes.list", {});
+      assert.equal(protectedCalls, 2);
+    } finally {globalThis.fetch = originalFetch; Reflect.deleteProperty(globalThis, "localStorage");}
   });
 
   test("does not install a verification response arriving after logout", async () => {
@@ -479,7 +670,8 @@ if (process.argv[2]) {
     `rejects an E1 account change ${duringCleanup ? "during" : "before"} expired attempt cleanup` +
       (applied ? " (post-commit failure)" : ""), {skip: process.platform === "win32"}, async context => {
     const dir = await mkdtemp(join(tmpdir(), "device-memory-expiry-"));
-    const sessions = [credential(), credential(), credential()];
+    const first = credential();
+    const sessions = [first, {...credential(), user_id: first.user_id}, credential()];
     let signins = 0;
     const accounts: string[] = [];
     globalThis.fetch = async (url, init) => {
@@ -666,22 +858,22 @@ if (process.argv[2]) {
     } finally { globalThis.fetch = originalFetch; await chmod(dir, 0o700); await rm(dir, {recursive: true}); }
   });
 
-  test("prunes expired attempts at the 24 hour boundary without extending them on resend", async () => {
+  test("prunes expired attempts at the 24 hour boundary before sending", async () => {
     const dir = await mkdtemp(join(tmpdir(), "device-expiry-"));
     const realNow = Date.now, start = realNow();
-    const attempt = randomUUID(); let selected = false;
+    const attempt = randomUUID(); let sent = false;
     Date.now = () => start;
-    globalThis.fetch = async (url, init) => {
+    globalThis.fetch = async url => {
       if (new URL(String(url)).pathname === "/auth.signup") return Response.json({accepted: true, attempt});
-      selected = JSON.parse(String(init?.body)).attempt !== undefined;
+      sent = true;
       return Response.json({accepted: true});
     };
     try {
       const client = new HttpTransport(origin, {persist: {dir}});
       await client.invoke("auth.signup", {email: "a@example.com"});
       Date.now = () => start + 86_400_000;
-      await client.invoke("auth.send_verification_email", {});
-      assert.ok(!selected);
+      await assert.rejects(client.invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
+      assert.ok(!sent);
       const file = join(dir, (await readdir(dir)).find(name => name.endsWith(".json"))!);
       assert.ok(JSON.parse(await readFile(file, "utf8")).attempts.length === 0);
     } finally { Date.now = realNow; globalThis.fetch = originalFetch; await rm(dir, {recursive: true}); }
@@ -891,15 +1083,16 @@ if (process.argv[2]) {
       const clients = ["a", "b", "c"].map(screen => ({screen, client: new HttpTransport(origin, scoped(screen, {persist: {dir}}))}));
       await Promise.all(clients.map(({screen, client}) => client.invoke("auth.signup", {email: screen + "@example.com"})));
       for (const {screen, client} of clients) {
-        await client.invoke("auth.send_verification_email", {});
-        assert.ok(sent === attempts.get(screen + "@example.com"));
+        const attempt = attempts.get(screen + "@example.com");
+        await client.invoke("auth.send_verification_email", {attempt});
+        assert.ok(sent === attempt);
       }
       const file = join(dir, (await readdir(dir)).find(name => name.endsWith(".json"))!);
       const saved = JSON.parse(await readFile(file, "utf8")).attempts;
       assert.ok(saved.length > 0 && saved.length <= 3);
-      for (const attempt of saved) {
-        await new HttpTransport(origin, scoped(attempt.screen, {persist: {dir}})).invoke("auth.send_verification_email", {});
-        assert.ok(sent === attempt.id);
+      if (saved.length > 1) {
+        const reopened = new HttpTransport(origin, scoped("a", {persist: {dir}}));
+        await assert.rejects(reopened.invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
       }
     } finally {globalThis.fetch = originalFetch; await rm(dir, {recursive: true});}
   });
@@ -974,7 +1167,7 @@ if (process.argv[2]) {
     } finally {resume.resolve(); globalThis.fetch = originalFetch; await rm(dir, {recursive: true});}
   });
 
-  test("attaches a generated scope to an existing transport without crossing signup screens", async () => {
+  test("attaches a generated scope and restores a single attempt across signup screens", async () => {
     const dir = await mkdtemp(join(tmpdir(), "device-attach-")), attempt = randomUUID(); let sent: string | undefined;
     globalThis.fetch = async (url, init) => {
       if (new URL(String(url)).pathname === "/auth.signup") return Response.json({accepted: true, attempt});
@@ -985,9 +1178,20 @@ if (process.argv[2]) {
       Reflect.set(first, scopeKey, Reflect.get(scoped("a"), scopeKey));
       Reflect.set(second, scopeKey, Reflect.get(scoped("b"), scopeKey));
       await first.invoke("auth.signup", {email: "a@example.com"});
-      await second.invoke("auth.send_verification_email", {}); assert.ok(sent === undefined);
+      await second.invoke("auth.send_verification_email", {}); assert.ok(sent === attempt);
       await first.invoke("auth.send_verification_email", {}); assert.ok(sent === attempt);
     } finally {globalThis.fetch = originalFetch; await rm(dir, {recursive: true});}
+  });
+
+  test("generated device activation preserves an explicit constructor scope", () => {
+    const activate = Symbol.for("chickinfry.store.signup.v1");
+    for (const Transport of [HttpTransport, BrowserHttpTransport]) {
+      const transport = new Transport(origin, scoped("join", {persist: false}));
+      const bind = Reflect.get(transport, activate);
+      assert.equal(bind.call(transport, "project"), true);
+      assert.equal(bind.call(transport, "project"), true);
+      assert.throws(() => bind.call(transport, "other"), unavailable);
+    }
   });
 
   test("rejects conflicting or malformed attached scopes without calling the server", async () => {
@@ -1037,12 +1241,14 @@ if (process.argv[2]) {
     try {
       const clients = ["a", "b", "c", "d"].map(screen => ({screen, client: new HttpTransport(origin, scoped(screen, {persist: {dir}}))}));
       for (const {screen, client} of clients) await client.invoke("auth.signup", {email: screen + "@example.com"});
-      await clients[3].client.invoke("auth.send_verification_email", {}); assert.ok(sent === attempts.get("d@example.com"));
+      await assert.rejects(clients[3].client.invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
+      await clients[3].client.invoke("auth.send_verification_email", {attempt: attempts.get("d@example.com")});
+      assert.ok(sent === attempts.get("d@example.com"));
       const file = join(dir, (await readdir(dir)).find(name => name.endsWith(".json"))!);
       const saved = JSON.parse(await readFile(file, "utf8")).attempts;
       assert.ok(saved.length === 3 && saved.every((value: {email: string; id: string}) => value.email !== "d@example.com" && attempts.get(value.email) === value.id));
-      await new HttpTransport(origin, scoped("a", {persist: {dir}})).invoke("auth.send_verification_email", {});
-      assert.ok(sent === attempts.get("a@example.com"));
+      const reopened = new HttpTransport(origin, scoped("a", {persist: {dir}}));
+      await assert.rejects(reopened.invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
     } finally {globalThis.fetch = originalFetch; await rm(dir, {recursive: true});}
   });
 
@@ -1076,13 +1282,17 @@ if (process.argv[2]) {
     const attempts = new Map<string, string>();
     const calls = {signup: 0, signin: 0, verify: 0, refresh: 0, reset: 0, protected: 0};
     let sentAccess: string | null = null, sentAttempt: string | undefined;
+    let rejectRefresh = false;
     let onSignup: (() => Promise<void>) | undefined, onSignin: (() => Promise<void>) | undefined;
     let onRefresh: (() => Promise<void>) | undefined, onReset: (() => Promise<void>) | undefined;
     globalThis.fetch = async (url, init) => {
       const operation = new URL(String(url)).pathname, input = JSON.parse(String(init?.body));
       if (operation === "/auth.signin") {const session = {...first}; calls.signin++; await onSignin?.(); return Response.json(session);}
       if (operation === "/auth.verify_email") {calls.verify++; return Response.json(verified);}
-      if (operation === "/auth.refresh") {calls.refresh++; await onRefresh?.(); return Response.json(rotated);}
+      if (operation === "/auth.refresh") {
+        calls.refresh++; await onRefresh?.();
+        return rejectRefresh ? Response.json({error: "unauthenticated"}, {status: 401}) : Response.json(rotated);
+      }
       if (operation === "/auth.signup") {
         calls.signup++; await onSignup?.();
         const attempt = randomUUID(); attempts.set(input.email, attempt);
@@ -1130,6 +1340,7 @@ if (process.argv[2]) {
       signupHook: (hook?: () => Promise<void>) => {onSignup = hook;},
       signinHook: (hook?: () => Promise<void>) => {onSignin = hook;},
       refreshHook: (hook?: () => Promise<void>) => {onRefresh = hook;},
+      rejectRefresh: () => {rejectRefresh = true;},
       resetHook: (hook?: () => Promise<void>) => {onReset = hook;},
       async memorySignup(applied = true) {
         const before = (await read()).attempts.length;
@@ -1184,10 +1395,10 @@ if (process.argv[2]) {
       const cleared = await f.read();
       assert.equal(cleared.authGeneration, String(BigInt(saved.authGeneration) + 1n));
       assert.deepEqual(cleared.pending, []); assert.equal(cleared.refresh, undefined); assert.equal(cleared.session, undefined);
-      assert.deepEqual(cleared.attempts, saved.attempts); assert.ok(!Reflect.get(f.device, "memory"));
+      assert.deepEqual(cleared.attempts, []); assert.ok(!Reflect.get(f.device, "memory"));
       const cleanup = f.writes.slice(writes).find(write => write.value.authGeneration === cleared.authGeneration)!;
       assert.ok(cleanup && cleanup.expected !== null);
-      assert.deepEqual(cleanup.value.selections, saved.selections);
+      assert.deepEqual(cleanup.value.selections, {});
       assert.equal(JSON.parse(cleanup.expected).authGeneration, saved.authGeneration);
       assert.ok(resetting ? JSON.parse(cleanup.expected).refresh === saved.refresh :
         JSON.parse(cleanup.expected).pending.includes(saved.pending[0]));
@@ -1212,6 +1423,25 @@ if (process.argv[2]) {
       clearTimeout(timeout); peerResponse.resolve(); response.resolve();
       await peer?.catch(() => {}); await request?.catch(() => {}); await f.close();
     }
+  });
+
+  test("a late refresh rejection after storage recovery cannot expose the previous user's signup", async () => {
+    const f = await rejoinFixture(), refreshing = deferred<void>(), release = deferred<void>();
+    let refresh: Promise<unknown> | undefined;
+    try {
+      await f.memorySignup();
+      f.rejectRefresh();
+      f.refreshHook(async () => {refreshing.resolve(); await release.promise;});
+      refresh = assert.rejects(f.b.invoke("auth.refresh", {refresh_token: f.first.refresh_token}), {status: 401});
+      await refreshing.promise;
+      Object.assign(f.first, credential());
+      await f.a.invoke("auth.signin", {});
+      release.resolve();
+      await refresh;
+      await assert.rejects(f.a.invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
+      assert.equal(f.attempt(), undefined);
+      assert.deepEqual((await f.read()).attempts, []);
+    } finally {release.resolve(); await refresh?.catch(() => {}); await f.close();}
   });
 
   test("STORE-REJOIN explicit authentication clears observed peer marks (start write failure)", async () => {
@@ -1389,6 +1619,7 @@ if (process.argv[2]) {
   test("STORE-REJOIN own verification preserves consumed email scope", async () => {
     const f = await rejoinFixture();
     try {
+      f.verified.user_id = f.first.user_id;
       await f.a.invoke("auth.signup", {email: "consumed@example.com"});
       f.fail(value => value.session?.sessionId === f.verified.session_id);
       await f.a.invoke("auth.verify_email", {attempt: f.attempts.get("consumed@example.com"), code: "123456"});
@@ -1533,7 +1764,7 @@ if (process.argv[2]) {
       await f.a.invoke("auth.signup", {email: "kept@example.com"});
       f.refreshHook(async () => {refreshing.resolve(); await refreshed.promise;});
       refresh = f.a.invoke("auth.refresh", {refresh_token: f.first.refresh_token}); await refreshing.promise;
-      const next = credential(); Object.assign(f.first, next);
+      const next = {...credential(), user_id: f.first.user_id}; Object.assign(f.first, next);
       f.signinHook(async () => {signingIn.resolve(); await signedIn.promise;});
       signin = f.a.invoke("auth.signin", {email: "next@example.com"}); await signingIn.promise;
       const before = await f.read();
@@ -1596,7 +1827,9 @@ if (process.argv[2]) {
       if (!remove) expected.push("base@example.com");
       assert.deepEqual(saved.attempts.map((item: any) => item.email).sort(), expected.sort());
       assert.ok(Reflect.get(f.device, "memory") === undefined);
-      await new HttpTransport(origin, scoped("a", {persist: {dir: f.dir}})).invoke("auth.send_verification_email", {});
+      const reopened = new HttpTransport(origin, scoped("a", {persist: {dir: f.dir}}));
+      await assert.rejects(reopened.invoke("auth.send_verification_email", {}), {code: "invalid_argument"});
+      await reopened.invoke("auth.send_verification_email", {attempt: f.attempts.get("memory@example.com")});
       assert.ok(f.attempt() === f.attempts.get("memory@example.com"));
     } finally {await f.close();}
   });
@@ -1710,13 +1943,13 @@ if (process.argv[2]) {
               if (!locks) await profile.addInitScript('Object.defineProperty(navigator,"locks",{value:undefined});');
               await first.goto(endpoint); await first.waitForFunction("window.ready");
               await first.evaluate('window.create("a"); window.client.invoke("auth.signup",{email:"a@example.com",password:crypto.randomUUID()})');
-              await second.goto(endpoint); await second.waitForFunction("window.ready");
-              await second.evaluate('window.create("b"); window.client.invoke("auth.signup",{email:"b@example.com",password:crypto.randomUUID()})');
               await first.reload(); await first.waitForFunction("window.ready");
               await first.evaluate('window.create("a"); window.client.invoke("auth.send_verification_email",{})');
               assert.ok(lastAttempt === attempts.get("a@example.com"));
-              await second.evaluate('window.client.invoke("auth.send_verification_email",{})');
-              assert.ok(lastAttempt === attempts.get("b@example.com"));
+              await second.goto(endpoint); await second.waitForFunction("window.ready");
+              await second.evaluate('window.create("b"); window.client.invoke("auth.signup",{email:"b@example.com",password:crypto.randomUUID()})');
+              assert.ok(await second.evaluate('window.client.invoke("auth.send_verification_email",{}).then(()=>false,error=>error.code==="invalid_argument")'));
+              assert.ok(lastAttempt === attempts.get("a@example.com"));
               if (name !== "webkit") {
                 await first.evaluate('window.client.invoke("auth.signin",{email:"a@example.com"})');
                 await first.reload(); await first.waitForFunction("window.ready");
@@ -1765,8 +1998,9 @@ if (process.argv[2]) {
               assert.ok(await first.evaluate('window.client.invoke("catalog.list_items",{}).then(value=>value.account==="anonymous")'));
               assert.ok(anonymousCalls === before + 1);
               await second.reload(); await second.waitForFunction("window.ready");
-              await second.evaluate('window.create("b"); window.client.invoke("auth.send_verification_email",{})');
-              assert.ok(lastAttempt === undefined);
+              const beforeResend = lastAttempt;
+              assert.ok(await second.evaluate('window.create("b"); window.client.invoke("auth.send_verification_email",{}).then(()=>false,error=>error.code==="invalid_argument")'));
+              assert.ok(lastAttempt === beforeResend);
             } finally {await profile.close();}
           });
         } finally {await browser.close();}

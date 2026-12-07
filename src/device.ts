@@ -25,7 +25,7 @@ interface Bundle {
   pending: string[]; refresh?: string;
 }
 interface Snapshot {raw: string | null; bundle: Bundle}
-interface Ticket {epoch: string; generation: string; attempt?: string; email?: string; marker: string;
+interface Ticket {epoch: string; generation: string; attempt?: string; storedAttempt?: boolean; email?: string; marker: string;
   sequence?: string; startedAt: number; logicalGeneration: string; localEpoch: string}
 type Send = (operation: string, input: Readonly<Record<string, unknown>>, token?: string, anonymous?: boolean, received?: (status: number) => void) => Promise<unknown>;
 const flights = new Map<string, Promise<unknown>>();
@@ -459,6 +459,7 @@ export class Device {
         if (!same) return false;
         if (!hasObserved(draft)) {current = draft; return false;}
         draft.authGeneration = next(draft.authGeneration); draft.pending = [];
+        if (draft.session) {draft.attempts = []; draft.selections = {};}
         delete draft.session; delete draft.refresh;
         draft.blocked = true; draft.block = crypto.randomUUID();
         return true;
@@ -472,25 +473,42 @@ export class Device {
       }
     }
     if (this.blocked && !this.memory && bundle.session && !bundle.blocked && !bundle.refresh && !bundle.pending.length &&
-        Date.parse("refreshExpiresAt" in bundle.session ? bundle.session.refreshExpiresAt : bundle.session.expiresAt) > Date.now() &&
+        (!("refreshExpiresAt" in bundle.session) || Date.parse(bundle.session.refreshExpiresAt) > Date.now()) &&
         (bundle.epoch !== this.blocked.epoch || BigInt(bundle.authGeneration) > BigInt(this.blocked.generation))) this.blocked = undefined;
     const expired = bundle.session;
     if (expired && "refreshExpiresAt" in expired && Date.parse(expired.refreshExpiresAt) <= Date.now()) {
       const cleared = await this.update(this.ticket(bundle, input), (draft, same) => {
-        if (!same || !draft.session || !("refreshToken" in draft.session) || draft.session.refreshToken !== expired.refreshToken) return false;
-        delete draft.session; delete draft.refresh; draft.authGeneration = next(draft.authGeneration); draft.blocked = true; draft.block = crypto.randomUUID(); return true;
+        const current = draft.session;
+        if (!same || !current || Object.entries(expired).some(([key, value]) => Reflect.get(current, key) !== value)) return false;
+        delete draft.session; delete draft.refresh;
+        draft.attempts = []; draft.selections = {};
+        draft.authGeneration = next(draft.authGeneration); draft.blocked = true; draft.block = crypto.randomUUID(); return true;
       });
       if (!publicAuth || operation === "auth.refresh" || !cleared) throw new ClientError("unauthenticated");
       bundle = cleared;
     }
     const targeting = ["auth.verify_email", "auth.send_verification_email"].includes(operation);
-    if (targeting && input.email === undefined && input.attempt === undefined && Date.now() >= bundle.observedAt) {
-      const attempt = bundle.attempts.find(value => value.screen === this.screen &&
-        value.sequence === bundle.selections[this.screen] && Date.now() >= value.startedAt && Date.now() - value.startedAt < day);
-      if (attempt) input = {...input, attempt: attempt.id};
+    const omitted = targeting && input.email === undefined && input.attempt === undefined;
+    if (omitted && bundle.pending.length) throw new ClientError("invalid_argument");
+    const browserSession = bundle.session;
+    if ((operation === "auth.signup" || omitted && bundle.attempts.length === 1) &&
+        browserSession && !("refreshExpiresAt" in browserSession) &&
+        Date.parse(browserSession.expiresAt) <= Date.now()) {
+      bundle = await this.confirmBrowserSession(bundle, browserSession, send);
+    }
+    if (targeting) {
+      if (omitted) {
+        const now = Date.now();
+        const eligible = bundle.attempts.filter(value => now >= value.startedAt && now - value.startedAt < day);
+        if (now < bundle.observedAt || eligible.length !== 1) throw new ClientError("invalid_argument");
+        input = {...input, attempt: eligible[0].id};
+      } else if (input.email !== undefined && input.attempt !== undefined) {
+        throw new ClientError("invalid_argument");
+      }
     }
     const ticket = this.ticket(bundle, input);
     const consumed = bundle.attempts.find(value => value.id === ticket.attempt);
+    ticket.storedAttempt = consumed !== undefined;
     ticket.email ??= consumed?.email;
     if (operation === "auth.signup") {
       const started = await this.update(ticket, (draft, same) => {
@@ -572,20 +590,50 @@ export class Device {
     return session;
   }
 
+  private async confirmBrowserSession(bundle: Bundle, expected: Session, send: Send): Promise<Bundle> {
+    // A protected cookie request can extend the server session without returning its expiry.
+    let confirmed: Session | undefined;
+    try {
+      const remote = this.session(await send("auth.session", {}));
+      if (Date.parse(remote.expiresAt) > Date.now()) confirmed = remote;
+    } catch (error) {
+      if (!(error instanceof OperationError) || error.status !== 401) throw error;
+    }
+    const updated = await this.update(this.ticket(bundle, {}), (draft, same) => {
+      const current = draft.session;
+      if (!same || !current || draft.pending.length !== bundle.pending.length ||
+          draft.pending.some((marker, index) => marker !== bundle.pending[index]) ||
+          current.sessionId !== expected.sessionId || current.userId !== expected.userId ||
+          current.expiresAt !== expected.expiresAt) return false;
+      if (confirmed?.sessionId !== current.sessionId || confirmed.userId !== current.userId) {
+        draft.attempts = []; draft.selections = {};
+        draft.pending = [];
+        draft.authGeneration = next(draft.authGeneration);
+      }
+      if (confirmed) draft.session = confirmed;
+      else delete draft.session;
+      return true;
+    });
+    if (!updated) throw new ClientError("unauthenticated");
+    return updated;
+  }
+
   private async install(ticket: Ticket, session: Session): Promise<Bundle | undefined> {
     const installed = await this.update(ticket, (draft, same) => {
-      const consumed = ticket.attempt === undefined || draft.attempts.some(value => value.id === ticket.attempt);
-      if (!same || !consumed) {
+      const eligible = !ticket.storedAttempt || draft.attempts.some(value => value.id === ticket.attempt);
+      if (!same || !eligible) {
         const before = draft.attempts.length + draft.pending.length;
         if (ticket.attempt) draft.attempts = draft.attempts.filter(value => value.id !== ticket.attempt && value.email !== ticket.email);
         draft.pending = draft.pending.filter(marker => marker !== ticket.marker);
         return before !== draft.attempts.length + draft.pending.length;
       }
+      const switchedUser = draft.session !== undefined && draft.session.userId !== session.userId;
       const changed = draft.session?.sessionId !== session.sessionId || draft.session?.userId !== session.userId;
       if (changed) draft.authGeneration = next(draft.authGeneration);
       draft.session = session; draft.blocked = false; delete draft.block;
       draft.pending = changed ? [] : draft.pending.filter(marker => marker !== ticket.marker); delete draft.refresh;
-      draft.attempts = draft.attempts.filter(value => value.id !== ticket.attempt && value.email !== (ticket.email ?? ("email" in session ? session.email : undefined)));
+      draft.attempts = switchedUser ? [] :
+        draft.attempts.filter(value => value.id !== ticket.attempt && value.email !== (ticket.email ?? ("email" in session ? session.email : undefined)));
       return true;
     }, true, true);
     if (installed?.session?.sessionId === session.sessionId && installed.session.userId === session.userId &&
@@ -623,6 +671,7 @@ export class Device {
           await this.update(ticket, (draft, same) => {
             if (!same || draft.refresh !== ticket.marker) return false;
             delete draft.session; delete draft.refresh; draft.pending = [];
+            draft.attempts = []; draft.selections = {};
             draft.authGeneration = next(draft.authGeneration); draft.blocked = true; draft.block = crypto.randomUUID(); return true;
           });
           throw error;

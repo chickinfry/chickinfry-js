@@ -14,15 +14,15 @@
     },
     {
       "path": "conformance/driver/main.mjs",
-      "sha256": "d00cc27dad260a27f2da11c336dfb63b1db1d8ef377e2a0f2bdfec736f77310f"
+      "sha256": "6564d2106cf836f8135cc70bbf60804b6ba92f426235eb92189380f2a68572a3"
     },
     {
       "path": "package-lock.json",
-      "sha256": "cf3a10618fdc68c4ee1b8b61df2113bfbba3620b96d96a81bc2062a2753953cb"
+      "sha256": "9287f3b12cc1ab2f4251521bca7520834793598b0d769f3d3ce013da3adba6c3"
     },
     {
       "path": "package.json",
-      "sha256": "bc5fb6cd0411d04fc8c4173234a37155a2dc8bced07184083293d4e6a662f199"
+      "sha256": "1ce98ff7b0b29bc5dfbaa02d379b5d5dca3de1c283ee15cc09cfc33d367c4fe0"
     },
     {
       "path": "src/auth/abuse-limits.ts",
@@ -122,11 +122,11 @@
     },
     {
       "path": "src/device.ts",
-      "sha256": "9dbdb427fa63e1a617c6e31d8737296d2f33dc4da663f3b40537994143bd0bd7"
+      "sha256": "c9add25cf67d70892550b792aaec467cbfbea5f26ffeb39861b0d0c55bc6905c"
     },
     {
       "path": "src/http.ts",
-      "sha256": "97c3f2881dca94df56a6d2ad9e5df4922c916ce94c6e47df21c5ab9176e1ca89"
+      "sha256": "1be2363e404a049e96c913e27ec3930a6a68c6c92791fab1b45bf9452e16ff38"
     },
     {
       "path": "src/index.ts",
@@ -156,5 +156,6 @@
       "path": "src/realtime/protocol.ts",
       "sha256": "0650c803127427182f2f3676f7f3c7ee90e79d62f905c2d05439783e8e0548a3"
     }
-  ]
+  ],
+  "requiredAuthSDK": true
 }

@@ -10,6 +10,8 @@ const sessionRefreshes = new WeakMap<object, Map<string, Promise<string>>>();
 // A successful cleanup does not resolve an unknown refresh result.
 const uncertainClears = new WeakMap<SessionStore, string>();
 const offlineRead = Symbol.for("chickinfry.offline.read.v1");
+const signupDevice = Symbol.for("chickinfry.store.signup.v1");
+const signupProjects = new WeakMap<object, string>();
 const connectionLosses = new WeakSet<ClientError>();
 type OfflineDefinition = Readonly<{revision: string; disabled: boolean; publicOperation: boolean; fields?: ReadFields}>;
 
@@ -50,6 +52,24 @@ function prepareDevice(transport: object, origin: string, configuration: ReturnT
     if (!attached) return configuration;
     return createDevice(origin, options, browser, token, configuration);
   } catch {throw failure();}
+}
+
+function prepareSignupDevice(
+  transport: object, origin: string, configuration: ReturnType<typeof createDevice>, project: string, browser: boolean,
+): ReturnType<typeof createDevice> {
+  const previous = signupProjects.get(transport);
+  if (previous !== undefined && previous !== project) throw failure();
+  const prepared = prepareDevice(transport, origin, configuration, browser);
+  if (!project) return prepared;
+  const scope = Symbol.for("chickinfry.store.scope.v1");
+  const entry = !browser && typeof process !== "undefined" ? process.argv?.[1] : undefined;
+  const app = entry && entry.length <= 256 ? entry : project;
+  const result = prepared.binding !== undefined ? prepared : createDevice(origin, {
+    persist: prepared.persist,
+    [scope]: {appId: app, projectId: project, origin, screen: "default"},
+  }, browser, undefined, prepared);
+  signupProjects.set(transport, project);
+  return result;
 }
 
 function canInvokeWithoutSession(store: SessionStore, operation: string, publicOperation: boolean): boolean {
@@ -111,6 +131,14 @@ export class HttpTransport implements Transport {
     sessionRefreshes.set(store, copy.refreshes);
     copy.sessionStore = store;
     return copy;
+  }
+
+  /** @internal */
+  [signupDevice](project: string): boolean {
+    if (this.token !== undefined || this.sessionStore) return false;
+    this.configuration = prepareSignupDevice(this, this.origin, this.configuration, project, false);
+    this.device = this.configuration.device;
+    return this.device !== undefined;
   }
 
   invoke(operation: string, input: Readonly<Record<string, unknown>>): Promise<unknown> {
@@ -382,6 +410,13 @@ export class BrowserHttpTransport implements Transport {
     this.configuration = createDevice(this.origin, options, true, Reflect.get(options, "token"));
     this.device = this.configuration.device;
   }
+  /** @internal */
+  [signupDevice](project: string): boolean {
+    this.configuration = prepareSignupDevice(this, this.origin, this.configuration, project, true);
+    this.device = this.configuration.device;
+    return this.device !== undefined;
+  }
+
   invoke(operation: string, input: Readonly<Record<string, unknown>>): Promise<unknown> {
     return this.#invoke(operation, input, false);
   }
