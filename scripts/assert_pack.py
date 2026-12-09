@@ -65,7 +65,7 @@ def assert_pack(directory):
                     raise ValueError("Provider reference in npm package manifest.")
                 exports = manifest.get("exports")
                 if (not isinstance(exports, dict)
-                        or not exports.keys() <= {".", "./auth", "./auth/runtime", "./logging"}
+                        or not exports.keys() <= {".", "./auth", "./auth/runtime", "./logging", "./queue/runtime"}
                         or any(not isinstance(target, str) or not target.startswith("./dist/")
                                or not target.endswith(".js") or "\\" in target
                                or is_private_entry(target)

@@ -97,6 +97,7 @@ class PackAssertionTest(unittest.TestCase):
             ".": "./dist/index.js", "./auth": "./dist/auth/index.js",
             "./auth/runtime": "./dist/auth/host.js",
             "./logging": "./dist/logging.js",
+            "./queue/runtime": "./dist/queue/runtime.js",
         }):
             with self.subTest(exports=exports):
                 self.pack([("package/package.json", tarfile.REGTYPE)],
