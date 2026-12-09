@@ -1,5 +1,5 @@
-import { insertIfAbsent } from "../orm-internal.js";
-import { and, createDatabase, not, or, type AppQueueMessagesRow, type Database, type DatabasePort } from "./private/database.js";
+import { findFirstPartitionHead, findFirstValues, insertIfAbsent, type PartitionHeadCondition } from "../orm-internal.js";
+import { and, createDatabase, or, type AppQueueMessagesRow, type Database, type DatabasePort } from "./private/database.js";
 
 /** The result of {@link enqueue}: the message ID, or why the message was not stored. */
 export type EnqueueResult = { readonly id: string } | { readonly error: "invalid_argument" | "conflict" };
@@ -33,7 +33,9 @@ function digestID(digest: Uint8Array): string {
  *
  * A message with an idempotency key gets an ID derived from that key, so a concurrent send with the same
  * key waits for the first transaction instead of aborting the caller's transaction on a unique violation.
- * A key is remembered while its message is stored.
+ * A key is remembered while its message is stored, including while kept as failed; call {@link retryFailed}
+ * to run a failed message again. Messages of one ordering key created within the same millisecond are ordered
+ * by their ID.
  */
 export async function enqueue(port: DatabasePort, message: unknown, now = Date.now()): Promise<EnqueueResult> {
   if (message === null || typeof message !== "object" || Array.isArray(message)) return { error: "invalid_argument" };
@@ -112,13 +114,18 @@ const runMs = 30_000;
 const retentionMs = 7 * 24 * 60 * 60_000;
 const leaseMs = runMs + 30_000;
 const pageSize = 64;
-// shortcut: a turn stops once this many ordering keys each wait for an earlier message, the next turn goes on.
-const waitingKeyLimit = 256;
 /** The most failed messages that {@link retryFailed} and {@link deleteFailed} read at once. */
 const targetLimit = 1000;
 // The column has no length limit of its own and the code comes from customer code.
 const errorCodeLimit = 255;
 const invalidTarget = "A failed-message target names up to 1000 messages, or every failed message.";
+
+/** Matches unkeyed messages or the earliest non-failed message of each ordering key. */
+const activeOrderingHead: PartitionHeadCondition<AppQueueMessagesRow> = {
+  partitionKey: "orderingKey",
+  partitionOrder: ["createdAt", "id"],
+  siblingWhere: c => c.failedAt.isNull(),
+};
 
 /** A condition on the message row, as the repository's conditional update takes it. */
 type RowFilter = Parameters<Database["appQueueMessages"]["updateIf"]>[1];
@@ -133,61 +140,11 @@ function retryDelayMs(attempts: number): number {
  * waits until the earlier one has failed or is gone, whatever run or retry the earlier one is in.
  */
 async function readyMessage(tx: Database, at: string): Promise<AppQueueMessagesRow | undefined> {
-  const waiting: string[] = [];
-  const waitingSet = new Set<string>();
-  let checkedUnkeyed = false;
-  let cursor: { availableAt: string; id: string } | undefined;
-  for (let scanPages = 0; ; ) {
-    const candidates = await tx.appQueueMessages.findMany({
-      where: c => and(
-        c.failedAt.isNull(),
-        c.availableAt.lte(at),
-        or(c.leasedUntil.isNull(), c.leasedUntil.lte(at)),
-        ...(waiting.length ? [or(c.orderingKey.isNull(), not(c.orderingKey.isIn(waiting)))] : []),
-        ...(cursor ? [or(c.availableAt.gt(cursor.availableAt), and(c.availableAt.eq(cursor.availableAt), c.id.gt(cursor.id)))] : []),
-      ),
-      orderBy: c => [c.availableAt.asc(), c.id.asc()],
-      limit: pageSize,
-    });
-    for (const candidate of candidates) {
-      const key = candidate.orderingKey;
-      if (key === null) return candidate;
-      if (waitingSet.has(key)) continue;
-      const [head] = await tx.appQueueMessages.findMany({
-        where: c => and(c.orderingKey.eq(key), c.failedAt.isNull()),
-        orderBy: c => [c.createdAt.asc(), c.id.asc()],
-        limit: 1,
-      });
-      if (!head) continue;
-      if (head.id === candidate.id) return head;
-      // Check readiness of the key's head in SQL to preserve PostgreSQL timestamp precision even when
-      // more than a page of later followers sit ahead of it by available_at.
-      const [readyHead] = await tx.appQueueMessages.findMany({
-        where: c => and(c.id.eq(head.id), c.failedAt.isNull(), c.availableAt.lte(at), or(c.leasedUntil.isNull(), c.leasedUntil.lte(at))),
-        limit: 1,
-      });
-      if (readyHead) return readyHead;
-      waitingSet.add(key);
-      if (waiting.length < waitingKeyLimit) waiting.push(key);
-    }
-    if (candidates.length === 0) return undefined;
-    if (waiting.length >= waitingKeyLimit) {
-      if (!checkedUnkeyed) {
-        checkedUnkeyed = true;
-        const [unkeyed] = await tx.appQueueMessages.findMany({
-          where: c => and(c.failedAt.isNull(), c.orderingKey.isNull(), c.availableAt.lte(at), or(c.leasedUntil.isNull(), c.leasedUntil.lte(at))),
-          orderBy: c => [c.availableAt.asc(), c.id.asc()],
-          limit: 1,
-        });
-        if (unkeyed) return unkeyed;
-      }
-      if (candidates.length < pageSize || ++scanPages >= 32) return undefined;
-      const last = candidates[candidates.length - 1];
-      cursor = { availableAt: last.availableAt, id: last.id };
-    } else if (candidates.length < pageSize) {
-      return undefined;
-    }
-  }
+  return findFirstPartitionHead(tx.appQueueMessages, {
+    where: c => and(c.failedAt.isNull(), c.availableAt.lte(at), or(c.leasedUntil.isNull(), c.leasedUntil.lte(at))),
+    head: activeOrderingHead,
+    orderBy: c => [c.availableAt.asc(), c.id.asc()],
+  });
 }
 
 /**
@@ -289,23 +246,34 @@ export async function pruneFailed(port: DatabasePort, now = Date.now()): Promise
 /**
  * When the queue has to be read again, or `undefined` when it holds no message: the earliest time a waiting
  * message is available, a running one loses its lease, or a failed one has been kept long enough. Never before
- * `now`. A message waiting for an earlier one of its ordering key keeps the queue due.
+ * `now`. A message waiting for an earlier one of its ordering key waits for that earlier message's available
+ * or lease time instead of keeping the queue due now.
  */
 export async function pendingUntil(port: DatabasePort, now = Date.now()): Promise<number | undefined> {
-  const messages = createDatabase(port).appQueueMessages;
-  // Read an open row first so a run settling between reads cannot hide its message; then read the earliest
-  // unleased message, earliest lease expiry, and earliest failed message without a 64-row blind spot.
-  const [anyOpen] = await messages.findMany({ where: c => c.failedAt.isNull(), orderBy: c => c.availableAt.asc(), limit: 1 });
-  const [waiting] = await messages.findMany({ where: c => and(c.failedAt.isNull(), c.leasedUntil.isNull()), orderBy: c => c.availableAt.asc(), limit: 1 });
-  const [leased] = await messages.findMany({ where: c => and(c.failedAt.isNull(), c.leasedUntil.isNotNull()), orderBy: c => c.leasedUntil.asc(), limit: 1 });
-  const [failed] = await messages.findMany({ where: c => c.failedAt.isNotNull(), orderBy: c => c.failedAt.asc(), limit: 1 });
-  const times = [
-    ...(anyOpen ? [Date.parse(anyOpen.leasedUntil ?? anyOpen.availableAt)] : []),
-    ...(waiting ? [Date.parse(waiting.availableAt)] : []),
-    ...(leased?.leasedUntil ? [Date.parse(leased.leasedUntil)] : []),
-    ...(failed?.failedAt ? [Date.parse(failed.failedAt) + retentionMs] : []),
-  ];
-  return times.length ? Math.max(now, Math.min(...times)) : undefined;
+  // Read every wake source in one statement so a concurrent settlement or release cannot slip between reads.
+  const { available, leased, failed } = await findFirstValues(createDatabase(port).appQueueMessages, {
+    available: {
+      column: "availableAt",
+      where: c => and(c.failedAt.isNull(), c.leasedUntil.isNull()),
+      head: activeOrderingHead,
+      orderBy: c => [c.availableAt.asc(), c.id.asc()],
+    },
+    leased: {
+      column: "leasedUntil",
+      where: c => and(c.failedAt.isNull(), c.leasedUntil.isNotNull()),
+      orderBy: c => c.leasedUntil.asc(),
+    },
+    failed: {
+      column: "failedAt",
+      where: c => c.failedAt.isNotNull(),
+      orderBy: c => [c.failedAt.asc(), c.id.asc()],
+    },
+  });
+  const times: number[] = [];
+  if (available !== null) times.push(Date.parse(available));
+  if (leased !== null) times.push(Date.parse(leased));
+  if (failed !== null) times.push(Date.parse(failed) + retentionMs);
+  return times.length === 0 ? undefined : Math.max(now, Math.min(...times));
 }
 
 /**

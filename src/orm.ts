@@ -1,4 +1,11 @@
-import { insertIfAbsentKey } from "./orm-internal.js";
+import {
+  findFirstPartitionHeadKey,
+  findFirstValuesKey,
+  insertIfAbsentKey,
+  type FindFirstPartitionHeadOptions,
+  type FirstValueQueries,
+  type PartitionHeadCondition,
+} from "./orm-internal.js";
 
 export class MissingMutationTargetError extends Error {
   override name = "MissingMutationTargetError";
@@ -291,17 +298,9 @@ export class Repository<
     let sql = `select ${this.selectList()} from ${this.relation}`;
     const where = typeof options.where === "function" ? options.where(this.table.columns) : options.where;
     if (options.where !== undefined) sql += ` where ${compileFilter(where as Filter, this.table, parameters)}`;
-    const requestedOrder = typeof options.orderBy === "function" ? options.orderBy(this.table.columns) : options.orderBy;
-    if (options.orderBy !== undefined && requestedOrder === undefined) throw new Error("Order callback must return a declared order.");
-    const orderBy = requestedOrder === undefined ? [] : Array.isArray(requestedOrder) ? requestedOrder : [requestedOrder];
-    if (orderBy.length > 0) {
-      sql += ` order by ${orderBy.map(({ column, direction }) => {
-        const validatedColumn = validateTableColumn(column, this.table);
-        if (direction !== "asc" && direction !== "desc") {
-          throw new Error(`Unsupported sort direction: ${String(direction)}`);
-        }
-        return `${quoteIdentifier(validatedColumn.databaseName, "column")} ${direction}`;
-      }).join(", ")}`;
+    const orderBy = this.compileOrderBy(options.orderBy);
+    if (orderBy !== "") {
+      sql += ` order by ${orderBy}`;
     }
     if (options.limit !== undefined) {
       assertNonNegativeInteger(options.limit, "limit");
@@ -331,6 +330,61 @@ export class Repository<
   /** @internal */
   async [insertIfAbsentKey](row: Insert & PrimaryKey): Promise<boolean> {
     return (await this.insertRow(row, "ignore")).length !== 0;
+  }
+
+  /** @internal */
+  async [findFirstPartitionHeadKey](options: FindFirstPartitionHeadOptions<Row>): Promise<Row | undefined> {
+    if (typeof options !== "object" || options === null || Array.isArray(options)) {
+      throw new Error("Partition head lookup options must be an object.");
+    }
+    if (options.head === undefined) {
+      throw new Error("Partition head condition must be an object.");
+    }
+    const parameters: unknown[] = [];
+    const orderBy = this.compileOrderBy(options.orderBy, "m");
+    if (orderBy === "") throw new Error("Partition head lookup requires an order.");
+    const where = this.compilePredicate(options.where, options.head, parameters, "m");
+    const sql = `select ${this.selectList("m")} from ${this.relation} m${where} order by ${orderBy} limit 1`;
+    return this.mapRows(await this.database.query(sql, parameters))[0];
+  }
+
+  /** @internal */
+  async [findFirstValuesKey](queries: FirstValueQueries<Row>): Promise<Record<string, unknown>> {
+    if (typeof queries !== "object" || queries === null || Array.isArray(queries)) {
+      throw new Error("First-value lookup requires a query map.");
+    }
+    const entries = Object.entries(queries);
+    if (entries.length === 0) throw new Error("First-value lookup requires at least one query.");
+    const parameters: unknown[] = [];
+    const projections: string[] = [];
+    const columns: { alias: string; column: AnyColumn }[] = [];
+    for (const [alias, query] of entries) {
+      const quotedAlias = quoteIdentifier(alias, "column");
+      if (typeof query !== "object" || query === null || Array.isArray(query)) {
+        throw new Error(`First-value query ${alias} must be an object.`);
+      }
+      if (!Object.hasOwn(this.table.columns, query.column)) {
+        throw new Error(`Unknown first-value column: ${String(query.column)}`);
+      }
+      const column = this.table.columns[query.column];
+      const orderBy = this.compileOrderBy(query.orderBy, "m");
+      if (orderBy === "") throw new Error("First-value lookup requires an order.");
+      const where = this.compilePredicate(query.where, query.head, parameters, "m");
+      projections.push(`(select ${columnReference(column.databaseName, "m")} from ${this.relation} m${where} order by ${orderBy} limit 1) as ${quotedAlias}`);
+      columns.push({ alias, column });
+    }
+    const sql = `select ${projections.join(", ")}`;
+    const databaseRow = (await this.database.query(sql, parameters))[0];
+    if (typeof databaseRow !== "object" || databaseRow === null || Array.isArray(databaseRow)) {
+      throw new TypeError(`${this.table.name} database row must be an object.`);
+    }
+    const result: Record<string, unknown> = {};
+    for (const { alias, column } of columns) {
+      if (!Object.hasOwn(databaseRow, alias)) throw new Error(`Database result column is missing: ${alias}`);
+      const value = databaseRow[alias];
+      result[alias] = value === null ? null : column.decodeDatabaseValue(value);
+    }
+    return result;
   }
 
   private async insertRow(row: Insert, conflict?: "update" | "ignore"): Promise<readonly Record<string, unknown>[]> {
@@ -478,10 +532,73 @@ export class Repository<
     return filters.length === 1 ? filters[0]! : and(...filters);
   }
 
-  private selectList(): string {
+  private selectList(alias?: string): string {
     return this.table.columnOrder
-      .map((key) => quoteIdentifier(this.table.columns[key].databaseName, "column"))
+      .map((key) => columnReference(this.table.columns[key].databaseName, alias))
       .join(", ");
+  }
+
+  private compileOrderBy(orderInput: FindManyOptions<Row>["orderBy"], alias?: string): string {
+    const requestedOrder = typeof orderInput === "function" ? orderInput(this.table.columns) : orderInput;
+    if (orderInput !== undefined && requestedOrder === undefined) throw new Error("Order callback must return a declared order.");
+    const orderBy = requestedOrder === undefined ? [] : Array.isArray(requestedOrder) ? requestedOrder : [requestedOrder];
+    if (orderBy.length === 0) return "";
+    return orderBy.map(({ column, direction }) => {
+      const validatedColumn = validateTableColumn(column, this.table);
+      if (direction !== "asc" && direction !== "desc") {
+        throw new Error(`Unsupported sort direction: ${String(direction)}`);
+      }
+      return `${columnReference(validatedColumn.databaseName, alias)} ${direction}`;
+    }).join(", ");
+  }
+
+  private compilePredicate(
+    where: FindManyOptions<Row>["where"],
+    head: PartitionHeadCondition<Row> | undefined,
+    parameters: unknown[],
+    alias: string,
+  ): string {
+    const clauses: string[] = [];
+    if (where !== undefined) {
+      const resolved = typeof where === "function" ? where(this.table.columns) : where;
+      clauses.push(`(${compileFilter(resolved as Filter, this.table, parameters, new Set(), alias)})`);
+    }
+    if (head !== undefined) {
+      clauses.push(this.compilePartitionHead(head, parameters, alias, "e"));
+    }
+    return clauses.length === 0 ? "" : ` where ${clauses.join(" and ")}`;
+  }
+
+  private compilePartitionHead(
+    head: PartitionHeadCondition<Row>,
+    parameters: unknown[],
+    outerAlias: string,
+    innerAlias: string,
+  ): string {
+    if (typeof head !== "object" || head === null || Array.isArray(head)) {
+      throw new Error("Partition head condition must be an object.");
+    }
+    if (!Object.hasOwn(this.table.columns, head.partitionKey)) {
+      throw new Error(`Unknown partition key column: ${String(head.partitionKey)}`);
+    }
+    if (!Array.isArray(head.partitionOrder) || head.partitionOrder.length === 0) {
+      throw new Error("Partition head requires at least one partition order column.");
+    }
+    checkColumnList(head.partitionOrder, this.table.columns, "partition order", false);
+    const keyName = this.table.columns[head.partitionKey].databaseName;
+    const outerKey = columnReference(keyName, outerAlias);
+    const innerKey = columnReference(keyName, innerAlias);
+    const siblingFilter = typeof head.siblingWhere === "function"
+      ? head.siblingWhere(this.table.columns)
+      : head.siblingWhere;
+    const siblingClause = head.siblingWhere !== undefined
+      ? ` and (${compileFilter(siblingFilter as Filter, this.table, parameters, new Set(), innerAlias)})`
+      : "";
+    const orderNames = head.partitionOrder.map((key: StringKey<Row>) => this.table.columns[key].databaseName);
+    const earlier = orderNames.length === 1
+      ? `${columnReference(orderNames[0]!, innerAlias)} < ${columnReference(orderNames[0]!, outerAlias)}`
+      : `(${orderNames.map((name) => columnReference(name, innerAlias)).join(", ")}) < (${orderNames.map((name) => columnReference(name, outerAlias)).join(", ")})`;
+    return `(${outerKey} is null or not exists (select 1 from ${this.relation} ${innerAlias} where ${innerKey} = ${outerKey}${siblingClause} and ${earlier}))`;
   }
 
   private mapRows(rows: readonly Record<string, unknown>[]): Row[] {
@@ -519,6 +636,7 @@ function compileFilter(
   table: object,
   parameters: unknown[],
   ancestors = new Set<object>(),
+  alias?: string,
 ): string {
   if (typeof filter !== "object" || filter === null || Array.isArray(filter)) {
     throw new Error("Filter must be an object.");
@@ -534,7 +652,7 @@ function compileFilter(
         const encodedValue = column.encodeDatabaseValue(filter.value);
         if (encodedValue === null) throw new Error("Use isNull or isNotNull for SQL NULL.");
         parameters.push(encodedValue);
-        return `${quoteIdentifier(column.databaseName, "column")} ${operator} $${parameters.length}`;
+        return `${columnReference(column.databaseName, alias)} ${operator} $${parameters.length}`;
       }
       case "in": {
         const column = validateTableColumn(filter.column, table);
@@ -549,30 +667,35 @@ function compileFilter(
           parameters.push(value);
           return `$${parameters.length}`;
         });
-        return `${quoteIdentifier(column.databaseName, "column")} in (${placeholders.join(", ")})`;
+        return `${columnReference(column.databaseName, alias)} in (${placeholders.join(", ")})`;
       }
       case "null": {
         const column = validateTableColumn(filter.column, table);
         if (typeof filter.negate !== "boolean") {
           throw new Error("Null filter negate must be a boolean.");
         }
-        return `${quoteIdentifier(column.databaseName, "column")} is ${filter.negate ? "not " : ""}null`;
+        return `${columnReference(column.databaseName, alias)} is ${filter.negate ? "not " : ""}null`;
       }
       case "and":
       case "or": {
         if (!Array.isArray(filter.filters) || filter.filters.length === 0) {
           throw new Error("A logical filter requires at least one child.");
         }
-        return `(${filter.filters.map((child) => compileFilter(child, table, parameters, ancestors)).join(` ${filter.kind} `)})`;
+        return `(${filter.filters.map((child) => compileFilter(child, table, parameters, ancestors, alias)).join(` ${filter.kind} `)})`;
       }
       case "not":
-        return `not (${compileFilter(filter.filter, table, parameters, ancestors)})`;
+        return `not (${compileFilter(filter.filter, table, parameters, ancestors, alias)})`;
       default:
         throw new Error("Unsupported filter kind.");
     }
   } finally {
     ancestors.delete(filter);
   }
+}
+
+function columnReference(databaseName: string, alias?: string): string {
+  const column = quoteIdentifier(databaseName, "column");
+  return alias === undefined ? column : `${alias}.${column}`;
 }
 
 function validateComparisonOperator(value: unknown): ComparisonOperator {

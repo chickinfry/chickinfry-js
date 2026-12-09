@@ -74,6 +74,29 @@ test("a run's response or thrown value becomes the recorded error code", async (
   assert.equal(errorCodeOfThrown(new TypeError("stopped")), "unavailable");
 });
 
+test("pendingUntil evaluates every wake source in a single query and decodes nullable timestamps", async () => {
+  const now = Date.UTC(2026, 11, 9);
+  const queries = [];
+  let rowResult = {available: null, leased: null, failed: null};
+  const port = {
+    async query(sql, params) {
+      queries.push({sql, params});
+      return [rowResult];
+    },
+    transaction() { throw new Error("Unexpected transaction"); },
+  };
+  assert.equal(await pendingUntil(port, now), undefined);
+  assert.equal(queries.length, 1);
+  assert.match(queries[0].sql, /not exists/i);
+  assert.deepEqual(queries[0].params, []);
+  rowResult = {available: "2026-12-09 00:05:00+00", leased: "2026-12-09 00:01:00+00", failed: "2026-12-09 00:00:00+00"};
+  assert.equal(await pendingUntil(port, now), now + 60_000);
+  assert.equal(queries.length, 2);
+  rowResult = {available: "2026-12-08 23:59:00+00", leased: null, failed: null};
+  assert.equal(await pendingUntil(port, now), now);
+  assert.equal(queries.length, 3);
+});
+
 const url = process.env.CHIK_TEST_DATABASE_URL;
 const minute = 60_000;
 const day = 24 * 60 * minute;
@@ -100,6 +123,28 @@ async function queue(t) {
 const row = async (port, id) => (await port.query(
   "select attempts, fence, available_at, leased_until, failed_at, last_error_code, created_at from app_queue_messages where id = $1", [id]))[0];
 const count = async port => (await port.query("select count(*)::int as count from app_queue_messages", []))[0].count;
+
+// Counts every SQL statement issued through a port, including statements inside transactions.
+function countQueries(port) {
+  let count = 0;
+  const wrap = target => ({
+    query(sql, params) {
+      count++;
+      return target.query(sql, params);
+    },
+    transaction(work) {
+      return target.transaction(tx => work(wrap(tx)));
+    },
+  });
+  return {
+    port: wrap(port),
+    reset() {
+      const value = count;
+      count = 0;
+      return value;
+    },
+  };
+}
 
 test("a claimed message runs once and is deleted when it completes", {skip: !url, timeout: 120000}, async t => {
   const port = await queue(t);
@@ -361,10 +406,10 @@ test("256 blocked ordering keys do not starve unkeyed messages or a 257th key", 
   const readyKey = await enqueue(port, {operation: "ready-key", input: {}, retries: 0, orderingKey: "ready-258"}, now + 2);
   const unkeyed = await enqueue(port, {operation: "unkeyed", input: {}, retries: 0}, now + 3);
   const first = await claim(port, now + 10);
-  assert.equal(first?.id, unkeyed.id);
+  assert.equal(first?.id, readyKey.id);
   assert.equal(await finish(port, first, null, now + 10), "completed");
   const second = await claim(port, now + 10);
-  assert.equal(second?.id, readyKey.id);
+  assert.equal(second?.id, unkeyed.id);
 });
 
 test("retryFailed places retried messages behind active and earlier-retried messages of the same key", {skip: !url, timeout: 120000}, async t => {
@@ -385,4 +430,84 @@ test("retryFailed places retried messages behind active and earlier-retried mess
     assert.equal(await finish(port, next, null, now + 25), "completed");
   }
   assert.deepEqual(order, [active.id, firstFailed.id, secondFailed.id]);
+});
+
+test("pendingUntil waits for a blocked ordering-key head instead of hot-polling on its followers", {skip: !url, timeout: 120000}, async t => {
+  const port = await queue(t);
+  const now = Date.UTC(2026, 11, 9);
+  const head = await enqueue(port, {operation: "head", input: {}, retries: 1, orderingKey: "acct"}, now);
+  const claimed = await claim(port, now);
+  assert.equal(claimed?.id, head.id);
+  // Follower is already available, but its head holds a 60s lease.
+  await enqueue(port, {operation: "follow", input: {}, retries: 0, orderingKey: "acct"}, now + 100);
+  assert.equal(await pendingUntil(port, now + 500), now + minute);
+  // After the head fails and backs off 1 minute, pendingUntil waits for that retry time.
+  assert.equal(await finish(port, claimed, "operation_failed", now + 500), "retried");
+  assert.equal(await pendingUntil(port, now + 1000), now + 500 + minute);
+  // A ready message on another key still marks the queue due immediately.
+  await enqueue(port, {operation: "other", input: {}, retries: 0, orderingKey: "other"}, now + 1000);
+  assert.equal(await pendingUntil(port, now + 1000), now + 1000);
+});
+
+test("readyMessage and pendingUntil run in O(1) queries past 2048 blocked follower rows and 256 waiting keys", {skip: !url, timeout: 120000}, async t => {
+  const port = await queue(t);
+  const now = Date.UTC(2026, 11, 9);
+  for (let index = 0; index < 257; index++) {
+    const key = `blocked-${index}`;
+    await enqueue(port, {operation: "head", input: {}, retries: 0, orderingKey: key, delayMs: 5 * minute}, now);
+    await enqueue(port, {operation: "follow", input: {}, retries: 0, orderingKey: key}, now + 1);
+  }
+  // Push more than 2048 follower rows on the 257th blocked key so a bounded JS scan or N+1 loop would fail or blow up query count.
+  await port.query(
+    "insert into app_queue_messages (id, operation, input, content_hash, idempotency_key, ordering_key, max_retries, attempts, fence, available_at, leased_until, failed_at, last_error_code, created_at) " +
+    "select gen_random_uuid(), 'follow', '{}', 'h', null, 'blocked-256', 0, 0, 0, $1, null, null, null, $1 from generate_series(1, 2100)",
+    [new Date(now + 2).toISOString()],
+  );
+  const ready = await enqueue(port, {operation: "ready", input: {}, retries: 0, orderingKey: "ready-after-2048"}, now + 3);
+  const metered = countQueries(port);
+  const claimed = await claim(metered.port, now + 10);
+  assert.equal(claimed?.id, ready.id);
+  // One NOT EXISTS select plus one fenced update, independent of blocked key/follower count.
+  assert.equal(metered.reset(), 2);
+  assert.equal(await finish(port, claimed, null, now + 10), "completed");
+  assert.equal(await pendingUntil(metered.port, now + 10), now + 5 * minute);
+  assert.equal(metered.reset(), 1);
+});
+
+test("pendingUntil reads every wake source in one snapshot so a concurrent unkeyed release is never missed", {skip: !url, timeout: 120000}, async t => {
+  const port = await queue(t);
+  const now = Date.UTC(2026, 11, 9);
+  await enqueue(port, {operation: "head", input: {}, retries: 0, orderingKey: "k1", delayMs: day}, now);
+  await enqueue(port, {operation: "follow", input: {}, retries: 0, orderingKey: "k1"}, now + 1);
+  const unkeyed = await enqueue(port, {operation: "unkeyed", input: {}, retries: 1}, now + 2);
+  const firstClaim = await claim(port, now + 2);
+  assert.equal(firstClaim?.id, unkeyed.id);
+  let reads = 0;
+  const releasing = new Proxy(port, {get(target, name) {
+    if (name !== "query") return Reflect.get(target, name).bind(target);
+    return async (...args) => {
+      const rows = await target.query(...args);
+      if (reads++ === 0) await releaseClaim(port, firstClaim);
+      return rows;
+    };
+  }});
+  // The single snapshot sees the lease before release instead of slipping to k1's 24h head.
+  assert.equal(await pendingUntil(releasing, now + 10), now + 2 + minute);
+  assert.equal(reads, 1);
+  // Once released, the unkeyed message makes the queue due immediately.
+  assert.equal(await pendingUntil(port, now + 10), now + 10);
+  const secondClaim = await claim(port, now + 10);
+  assert.equal(secondClaim?.id, unkeyed.id);
+  reads = 0;
+  const retrying = new Proxy(port, {get(target, name) {
+    if (name !== "query") return Reflect.get(target, name).bind(target);
+    return async (...args) => {
+      const rows = await target.query(...args);
+      if (reads++ === 0) assert.equal(await finish(port, secondClaim, "operation_failed", now + 10), "retried");
+      return rows;
+    };
+  }});
+  assert.equal(await pendingUntil(retrying, now + 10), now + 10 + minute);
+  assert.equal(reads, 1);
+  assert.equal(await pendingUntil(port, now + 10), now + 10 + minute);
 });

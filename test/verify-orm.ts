@@ -2,6 +2,7 @@ import {strict as assert} from "node:assert";
 import {MissingMutationTargetError, Repository, defineTable, encodeValue, or} from "../src/orm.js";
 import type {DatabasePort, Filter} from "../src/orm.js";
 import {insertIfAbsent} from "../src/auth/host.js";
+import {findFirstPartitionHead, findFirstValues} from "../src/orm-internal.js";
 
 interface Row {id:string; quantity:number; note:string|null}
 const table=defineTable<Row>({name:"items",primaryKey:["id"],updateColumns:["quantity","note"],columns:{id:"id",quantity:"quantity",note:{databaseName:"note",encode:value=>encodeValue("string",true,value)}}});
@@ -67,3 +68,56 @@ assert.equal(calls,before,"null comparisons must never reach the database");
 failure=Object.assign(new Error("database unavailable"),{code:"database_failed"});
 await assert.rejects(repo.update({id:"one"},{quantity:1}),error=>error === failure);
 await assert.rejects(repo.increment({id:"one"},{quantity:1}),error=>error === failure);
+failure=undefined;
+const strictTable = defineTable<Row>({
+  name: "items",
+  primaryKey: ["id"],
+  columns: {
+    id: {databaseName: "id", encode: value => encodeValue("string", false, value), decode: value => encodeValue("string", false, value) as string},
+    quantity: {databaseName: "quantity", encode: value => encodeValue("integer", false, value), decode: value => encodeValue("integer", false, value) as number},
+    note: {databaseName: "note", encode: value => encodeValue("string", true, value), decode: value => encodeValue("string", true, value) as string | null},
+  },
+});
+const strictRepo = new Repository<Row>(port, strictTable);
+rows = [{id: "one", quantity: 2, note: "acct"}];
+const headRow = await findFirstPartitionHead(strictRepo, {
+  where: c => c.quantity.lte(5),
+  head: {partitionKey: "note", partitionOrder: ["quantity", "id"], siblingWhere: c => c.quantity.gt(0)},
+  orderBy: c => [c.quantity.asc(), c.id.asc()],
+});
+assert.deepEqual(headRow, {id: "one", quantity: 2, note: "acct"});
+assert.equal(
+  sql,
+  'select m."id", m."quantity", m."note" from "public"."items" m where (m."quantity" <= $1) and (m."note" is null or not exists (select 1 from "public"."items" e where e."note" = m."note" and (e."quantity" > $2) and (e."quantity", e."id") < (m."quantity", m."id"))) order by m."quantity" asc, m."id" asc limit 1',
+);
+assert.deepEqual(parameters, [5, 0]);
+rows = [];
+assert.equal(await findFirstPartitionHead(strictRepo, {
+  head: {partitionKey: "note", partitionOrder: ["id"]},
+  orderBy: c => c.id.asc(),
+}), undefined);
+assert.match(sql, /e\."id" < m\."id"\)\) order by m\."id" asc limit 1$/);
+rows = [{firstQty: null, maxNote: "z"}];
+const firstValues = await findFirstValues(strictRepo, {
+  firstQty: {
+    column: "quantity",
+    where: c => c.quantity.gte(1),
+    head: {partitionKey: "note", partitionOrder: ["id"]},
+    orderBy: c => c.quantity.asc(),
+  },
+  maxNote: {
+    column: "note",
+    where: c => c.note.isNotNull(),
+    orderBy: c => c.note.desc(),
+  },
+});
+assert.deepEqual(firstValues, {firstQty: null, maxNote: "z"});
+assert.equal(
+  sql,
+  'select (select m."quantity" from "public"."items" m where (m."quantity" >= $1) and (m."note" is null or not exists (select 1 from "public"."items" e where e."note" = m."note" and e."id" < m."id")) order by m."quantity" asc limit 1) as "firstQty", (select m."note" from "public"."items" m where (m."note" is not null) order by m."note" desc limit 1) as "maxNote"',
+);
+assert.deepEqual(parameters, [1]);
+await assert.rejects(findFirstPartitionHead(strictRepo, {head: undefined as never, orderBy: c => c.id.asc()}), /Partition head condition must be an object\./);
+await assert.rejects(findFirstPartitionHead(strictRepo, {head: {partitionKey: "note", partitionOrder: []}, orderBy: c => c.id.asc()}), /partition order/);
+await assert.rejects(findFirstValues(strictRepo, {}), /at least one query/);
+await assert.rejects(findFirstValues(strictRepo, {bad: {column: "missing" as never, orderBy: c => c.id.asc()}}), /Unknown first-value column/);
