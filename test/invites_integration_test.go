@@ -200,7 +200,7 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 	}
 	for _, script := range []string{
 		"verify-sessions.js", "verify-invites.js", "verify-postgres.js", "verify-signup-hook.js",
-		"verify-auth-email.js", "verify-auth-runtime.js", "verify-auth-device.js",
+		"verify-auth-email.js", "verify-auth-runtime.js", "verify-auth-device.js", "verify-queue-runtime.js",
 	} {
 		t.Run(script, func(t *testing.T) {
 			command := exec.CommandContext(
