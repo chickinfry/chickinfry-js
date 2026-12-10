@@ -65,6 +65,31 @@ for(const filter of [{kind:"comparison",column:table.columns.note,operator:"=",v
  await assert.rejects(repo.findMany({where:filter as Filter}),/null|NULL/);
 }
 assert.equal(calls,before,"null comparisons must never reach the database");
+rows = [{count: "2"}];
+assert.equal(await privateRepo.count(columns => columns.quantity.gte(2)), 2);
+assert.match(sql, /^select count\(\*\)::text as count from "chik_delivery"\."items" where "quantity" >= \$1$/);
+assert.deepEqual(parameters, [2]);
+rows = [{count: "0"}];
+assert.equal(await repo.count(), 0);
+rows = [{count: "9007199254740992"}];
+await assert.rejects(repo.count(), /Invalid row count/);
+
+const beforeBulk = calls;
+await repo.insertMany([]);
+assert.equal(calls, beforeBulk);
+await privateRepo.insertMany([{id: "one", quantity: 1}, {id: "two", note: null}]);
+assert.equal(calls, beforeBulk + 1);
+assert.match(sql, /^insert into "chik_delivery"\."items" \("id", "quantity", "note"\) values \(\$1, \$2, default\), \(\$3, default, \$4\)$/);
+assert.deepEqual(parameters, ["one", 1, "two", null]);
+const beforeLock = calls;
+await assert.rejects(repo.findById({id: "one"}, {lock: "share"}), /shared read locks/);
+assert.equal(calls, beforeLock);
+const transactionRepo = new Repository<Row>({...port, supportsShareLock: true}, table);
+rows = [];
+assert.equal(await transactionRepo.findById({id: "missing"}, {lock: "share"}), null);
+assert.match(sql, /limit \$2 for share$/);
+assert.deepEqual(await transactionRepo.findMany({lock: "share"}), []);
+assert.match(sql, /from "public"\."items" for share$/);
 failure=Object.assign(new Error("database unavailable"),{code:"database_failed"});
 await assert.rejects(repo.update({id:"one"},{quantity:1}),error=>error === failure);
 await assert.rejects(repo.increment({id:"one"},{quantity:1}),error=>error === failure);

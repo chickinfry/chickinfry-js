@@ -13,6 +13,7 @@ export class MissingMutationTargetError extends Error {
 }
 
 export interface DatabasePort {
+  readonly supportsShareLock?: true;
   query(sql: string, parameters: readonly unknown[]): Promise<readonly Record<string, unknown>[]>;
   transaction<T>(work: (tx: DatabasePort) => Promise<T>): Promise<T>;
 }
@@ -270,7 +271,10 @@ export interface FindManyOptions<Row extends object> {
   readonly orderBy?: Order | readonly Order[] | ((columns: TableDefinition<Row>["columns"]) => Order | readonly Order[]) | undefined;
   readonly limit?: number | undefined;
   readonly offset?: number | undefined;
+  readonly lock?: "share" | undefined;
 }
+
+export type FindByIdOptions = Pick<FindManyOptions<object>, "lock">;
 
 type NumericIncrementFields<Update extends object> = {
   [Key in StringKey<Update> as NonNullable<Update[Key]> extends number ? Key : never]: number;
@@ -312,15 +316,56 @@ export class Repository<
       parameters.push(options.offset);
       sql += ` offset $${parameters.length}`;
     }
+    if (options.lock !== undefined) {
+      if (options.lock !== "share") throw new Error("Unsupported read lock.");
+      if (this.database.supportsShareLock !== true) {
+        throw new Error("This connection does not support shared read locks in an active transaction.");
+      }
+      sql += " for share";
+    }
     return this.mapRows(await this.database.query(sql, parameters));
   }
 
-  async findById(key: PrimaryKey): Promise<Row | null> {
-    return (await this.findMany({ where: this.primaryKeyFilter(key), limit: 1 }))[0] ?? null;
+  async findById(key: PrimaryKey, options: FindByIdOptions = {}): Promise<Row | null> {
+    return (await this.findMany({ where: this.primaryKeyFilter(key), limit: 1, lock: options.lock }))[0] ?? null;
+  }
+
+  async count(where?: FindManyOptions<Row>["where"]): Promise<number> {
+    const parameters: unknown[] = [];
+    let sql = `select count(*)::text as count from ${this.relation}`;
+    if (where !== undefined) {
+      const filter = typeof where === "function" ? where(this.table.columns) : where;
+      sql += ` where ${compileFilter(filter, this.table, parameters)}`;
+    }
+    const [row] = await this.database.query(sql, parameters);
+    const count = typeof row?.count === "string" && /^\d+$/.test(row.count) ? Number(row.count) : NaN;
+    if (!Number.isSafeInteger(count)) throw new Error("Invalid row count.");
+    return count;
   }
 
   async insert(row: Insert): Promise<Row> {
     return this.requireRow(await this.insertRow(row), "insert");
+  }
+
+  async insertMany(rows: readonly Insert[]): Promise<void> {
+    if (rows.length === 0) return;
+    const keys = this.table.insertColumns.length ? this.table.insertColumns : this.table.primaryKey.slice(0, 1);
+    const columns = keys.map((key) => quoteIdentifier(this.table.columns[key].databaseName, "column"));
+    const parameters: unknown[] = [];
+    const values = rows.map((row) => {
+      const record = this.insertRecord(row);
+      const placeholders = keys.map((key) => {
+        if (!Object.hasOwn(record, key) || record[key] === undefined) return "default";
+        if (parameters.length === 65_535) throw new Error("Batch insert exceeds the database parameter limit.");
+        parameters.push(this.table.columns[key].encodeDatabaseValue(record[key]));
+        return `$${parameters.length}`;
+      });
+      return `(${placeholders.join(", ")})`;
+    });
+    await this.database.query(
+      `insert into ${this.relation} (${columns.join(", ")}) values ${values.join(", ")}`,
+      parameters,
+    );
   }
 
   async upsert(row: Insert & PrimaryKey): Promise<Row> {
@@ -387,7 +432,7 @@ export class Repository<
     return result;
   }
 
-  private async insertRow(row: Insert, conflict?: "update" | "ignore"): Promise<readonly Record<string, unknown>[]> {
+  private insertRecord(row: Insert) {
     const record = inputRecord(row, "insert");
     assertKnownInputColumns(record, this.table.insertColumns, "insert");
     for (const column of this.table.requiredInsertColumns) {
@@ -395,6 +440,11 @@ export class Repository<
         throw new Error(`Missing required insert column value: ${String(column)}`);
       }
     }
+    return record;
+  }
+
+  private async insertRow(row: Insert, conflict?: "update" | "ignore"): Promise<readonly Record<string, unknown>[]> {
+    const record = this.insertRecord(row);
     const keys = this.table.insertColumns.filter((key) => Object.hasOwn(record, key) && record[key] !== undefined);
     let sql = keys.length === 0
       ? `insert into ${this.relation} default values`
