@@ -4,6 +4,7 @@ import { encodeTimestampValue } from "../orm.js";
 import { insertIfAbsent } from "../orm-internal.js";
 import { cleanupCandidates as candidates, emailPolicy, type CleanupCondition } from "./core/rules.js";
 import type { Store } from "./core/store.js";
+import { createOAuthStore, type OAuthStore } from "./private/oauth-store.js";
 
 export type { DatabasePort } from "./private/database.js";
 export { encodeTimestampValue, cleanupBudgetMillis };
@@ -23,12 +24,13 @@ function cleanupFilter({cutoff, idleCutoff, legacyCutoff, absoluteCutoff}: Clean
   return or(...filters);
 }
 
-export interface RuntimeStore extends Store {
+export interface RuntimeStore extends Store, OAuthStore {
   transaction<T>(work: (tx: Store) => Promise<T>): Promise<T>;
 }
 
 export function createStore(port: DatabasePort): RuntimeStore {
   const db = createDatabase(port);
+  const oauth = createOAuthStore(port);
   return {
     signup: id => db.appAuthSignupRequests.findById({id}),
     signupsByEmail: email => db.appAuthSignupRequests.findMany({where: c => c.email.eq(email)}),
@@ -97,6 +99,23 @@ export function createStore(port: DatabasePort): RuntimeStore {
     },
     identity: (provider, subject) => db.appAuthIdentities.findById({provider, subject}),
     createIdentity: (provider, subject, userId) => db.appAuthIdentities.insert({provider, subject, userId}),
+    deleteIdentities: async userId => { await port.query("DELETE FROM public.app_auth_identities WHERE user_id = $1", [userId]); },
+    createIdentityFull: values => oauth.createIdentityFull(values),
+    updateIdentity: (provider, subject, userId, values) => oauth.updateIdentity(provider, subject, userId, values),
+    identitiesByUser: userId => oauth.identitiesByUser(userId),
+    deleteIdentity: (provider, subject) => oauth.deleteIdentity(provider, subject),
+    invalidatePasswordAndBumpSession: (id, version) => oauth.invalidatePasswordAndBumpSession(id, version),
+    denyApprovedDevices: userId => oauth.denyApprovedDevices(userId),
+    deleteMfaFactors: userId => oauth.deleteMfaFactors(userId),
+    flowStateByHash: hash => oauth.flowStateByHash(hash),
+    lockFlowStateById: id => oauth.lockFlowStateById(id),
+    createFlowState: values => oauth.createFlowState(values),
+    consumeFlowState: (kind, stateHash, nowIso) => oauth.consumeFlowState(kind, stateHash, nowIso),
+    updateFlowState: (id, values) => oauth.updateFlowState(id, values),
+    incrementFlowStateFailed: id => oauth.incrementFlowStateFailed(id),
+    deleteFlowState: id => oauth.deleteFlowState(id),
+    cleanupExpiredFlowStates: (cutoff, limit) => oauth.cleanupExpiredFlowStates(cutoff, limit),
+    getIdentity: (provider, subject) => oauth.getIdentity(provider, subject),
     session: id => db.appAuthSessions.findById({id}),
     sessionByToken: async hash => (await db.appAuthSessions.findMany({where: c => c.tokenHash.eq(hash), limit: 1}))[0],
     lockSession: (id, hash) => db.appAuthSessions.updateIf({id}, c => hash

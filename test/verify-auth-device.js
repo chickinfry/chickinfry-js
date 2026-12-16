@@ -69,14 +69,14 @@ test("code guesses without a client address are counted per signed-in person", {
   // would let one caller block everyone else's approvals.
   for (let attempt = 0; attempt < 5; attempt++) {
     await rejected(auth.describeDeviceAuthorization("AAAA-AAAA", undefined, {id: attacker.userId}), "device_code_invalid", 400);
-    await rejected(auth.approveDeviceAuthorization({id: attacker.userId}, "AAAA-AAAA"), "device_code_invalid", 400);
+    await rejected(auth.approveDeviceAuthorization({id: attacker.userId, sessionId: attacker.sessionId}, "AAAA-AAAA"), "device_code_invalid", 400);
   }
   await rejected(auth.describeDeviceAuthorization(started.userCode, undefined, {id: attacker.userId}), "rate_limited", 429);
-  await rejected(auth.approveDeviceAuthorization({id: attacker.userId}, started.userCode), "rate_limited", 429);
+  await rejected(auth.approveDeviceAuthorization({id: attacker.userId, sessionId: attacker.sessionId}, started.userCode), "rate_limited", 429);
 
   const details = await auth.describeDeviceAuthorization(started.userCode, undefined, {id: victim.userId});
   assert.equal(details.deviceName, "victim-laptop");
-  await auth.approveDeviceAuthorization({id: victim.userId}, started.userCode);
+  await auth.approveDeviceAuthorization({id: victim.userId, sessionId: victim.sessionId}, started.userCode);
   const tokens = await auth.pollDeviceAuthorization(started.deviceCode);
   assert.equal(tokens.userId, victim.userId);
   assert.equal((await auth.session(tokens.accessToken)).authenticatedAt, null);
@@ -91,11 +91,11 @@ test("malformed device codes are refused before they spend the caller budget", {
   const caller = callerId();
   for (let attempt = 0; attempt < 12; attempt++) {
     await rejected(auth.describeDeviceAuthorization("not a code", caller), "invalid_input", 400);
-    await rejected(auth.approveDeviceAuthorization({id: user.userId}, "0000-0000", caller), "invalid_input", 400);
+    await rejected(auth.approveDeviceAuthorization({id: user.userId, sessionId: user.sessionId}, "0000-0000", caller), "invalid_input", 400);
   }
   const started = await auth.startDeviceAuthorization({}, caller);
   await auth.describeDeviceAuthorization(started.userCode, caller);
-  const approved = await auth.approveDeviceAuthorization({id: user.userId}, started.userCode, caller);
+  const approved = await auth.approveDeviceAuthorization({id: user.userId, sessionId: user.sessionId}, started.userCode, caller);
   assert.equal(approved.status, "approved");
 });
 
@@ -124,7 +124,7 @@ test("expired device requests are removed by the bounded cleanup pass", {skip: !
   await db.appAuthDeviceRequests.update({id: row.id}, {expiresAt: "2000-01-01T00:00:00.000Z"});
   console.error = message => logs.push(message);
   try {
-    await auth.approveDeviceAuthorization({id: user.userId}, started.userCode, callerId());
+    await auth.approveDeviceAuthorization({id: user.userId, sessionId: user.sessionId}, started.userCode, callerId());
   } catch {
     // Approval of an expired request is rejected; the cleanup below still runs.
   } finally { console.error = original; }
@@ -153,7 +153,7 @@ test("the approval page can read the request before deciding", {skip: !url, time
   assert.ok(Number.isFinite(Date.parse(details.createdAt)));
   assert.equal(details.expiresAt, started.expiresAt);
   // The preview must not consume the request.
-  const approved = await auth.approveDeviceAuthorization({id: user.userId}, started.userCode, caller);
+  const approved = await auth.approveDeviceAuthorization({id: user.userId, sessionId: user.sessionId}, started.userCode, caller);
   assert.equal(approved.status, "approved");
   await rejected(auth.describeDeviceAuthorization(started.userCode, caller), "device_code_used", 400);
   await rejected(auth.describeDeviceAuthorization("AAAA-AAAA", caller), "device_code_invalid", 400);
@@ -231,7 +231,7 @@ test("an account without a password can approve a device sign-in", {skip: !url, 
   const ambiguous = await auth.signinIdentity("github", email);
   assert.equal((await auth.session(ambiguous.accessToken)).authenticatedAt, null);
   const started = await auth.startDeviceAuthorization({}, callerId());
-  await auth.approveDeviceAuthorization({id: account.userId}, started.userCode, callerId());
+  await auth.approveDeviceAuthorization({id: account.userId, sessionId: account.sessionId}, started.userCode, callerId());
   const tokens = await auth.pollDeviceAuthorization(started.deviceCode);
   assert.equal(tokens.userId, account.userId);
   const session = await auth.session(tokens.accessToken);
@@ -255,7 +255,7 @@ test("device polling enforces the interval and expiry", {skip: !url, timeout: 12
   await rejected(auth.pollDeviceAuthorization(started.deviceCode), "authorization_pending", 400);
 
   // Expiry ends the request even when it was approved in time.
-  await auth.approveDeviceAuthorization({id: user.userId}, started.userCode, callerId());
+  await auth.approveDeviceAuthorization({id: user.userId, sessionId: user.sessionId}, started.userCode, callerId());
   clock += 11 * 60_000;
   await rejected(auth.pollDeviceAuthorization(started.deviceCode), "expired_token", 400);
 });
@@ -270,9 +270,9 @@ test("device codes are rejected after repeated wrong entries", {skip: !url, time
   const caller = callerId();
   const started = await auth.startDeviceAuthorization({}, caller);
 
-  await rejected(auth.approveDeviceAuthorization({id: user.userId}, "AAAA-AAAA", caller), "device_code_invalid", 400);
+  await rejected(auth.approveDeviceAuthorization({id: user.userId, sessionId: user.sessionId}, "AAAA-AAAA", caller), "device_code_invalid", 400);
   // The real code still works for the same approver within the attempt budget.
-  const approved = await auth.approveDeviceAuthorization({id: user.userId}, started.userCode, caller);
+  const approved = await auth.approveDeviceAuthorization({id: user.userId, sessionId: user.sessionId}, started.userCode, caller);
   assert.equal(approved.status, "approved");
 
   const other = await auth.startDeviceAuthorization({}, caller);

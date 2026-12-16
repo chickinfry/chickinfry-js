@@ -124,6 +124,7 @@ export interface Store {
   deleteExpiredActionToken(row: AppAuthActionTokensRow, cutoff: string): Promise<void>;
   identity(provider: string, subject: string): Promise<AppAuthIdentitiesRow | null | undefined>;
   createIdentity(provider: string, subject: string, userId: string): Promise<AppAuthIdentitiesRow>;
+  deleteIdentities(userId: string): Promise<void>;
   session(id: string): Promise<AppAuthSessionsRow | null | undefined>;
   sessionByToken(hash: string): Promise<AppAuthSessionsRow | undefined>;
   lockSession(id: string, hash?: string): Promise<AppAuthSessionsRow | undefined>;

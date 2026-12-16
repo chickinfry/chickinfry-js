@@ -60,8 +60,8 @@ test("injecting log redaction preserves the runtime error constructor", async ()
 });
 
 test("exact corpus, crossing matches, case-sensitive literals and percent escapes agree with the host oracle", () => {
-  const values = ["private", "private-long", "a.*$[x]\n가", "redacted", "z", "xy", "abc", "four", "가", "가a", "ABCD", "BCDEFG", "literal%2F", ""];
-  for (const message of ["normal line\nretained", ...values, "ABCDEFG ABCDBCDABC", "private-long private a.*$[x]\n가 redacted four 가a", "literal%2f literal%2F"]) {
+  const values = ["private", "private-long", "a.*$[x]\n\uac00", "redacted", "z", "xy", "abc", "four", "\uac00", "\uac00a", "ABCD", "BCDEFG", "literal%2F", ""];
+  for (const message of ["normal line\nretained", ...values, "ABCDEFG ABCDBCDABC", "private-long private a.*$[x]\n\uac00 redacted four \uac00a", "literal%2f literal%2F"]) {
     equal(redactLog(message, {values}), reference(message, values), "host corpus");
   }
   let seed = 0x234;
@@ -97,7 +97,7 @@ test("snapshot and byte, state and merged-range limits fail without returning pa
   assert.throws(() => redactLog("normal", {values: ["x".repeat(131072)]}));
   equal(runWithLogRedaction({values: ["x".repeat(131072)]}, () => { console.log("discard this record"); return "business result"; }), "business result", "matcher budget cannot change work result");
   equal(redactLog("x".repeat(4 << 20), {values: []}).length, 4 << 20, "input byte boundary");
-  assert.throws(() => redactLog("가".repeat(1500000), {values: []}));
+  assert.throws(() => redactLog("\uac00".repeat(1500000), {values: []}));
   assert.throws(() => redactLog("x".repeat((4 << 20) + 1), {values: ["x"]}));
   assert.throws(() => redactLog(".".repeat((4 << 20) - 2) + "s", {values: ["s"]}));
 });

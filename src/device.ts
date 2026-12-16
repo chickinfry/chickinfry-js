@@ -422,7 +422,7 @@ export class Device {
   }
 
   async invoke(operation: string, input: Readonly<Record<string, unknown>>, send: Send, publicOperation = false): Promise<unknown> {
-    const authChange = ["auth.signin", "auth.signup", "auth.verify_email", "auth.identity", "auth.signin_with_code", "auth.exchange_code"].includes(operation);
+    const authChange = ["auth.signin", "auth.signup", "auth.verify_email", "auth.verify_oauth_email", "auth.identity", "auth.signin_with_code", "auth.exchange_code"].includes(operation);
     const reset = ["auth.request_password_reset", "auth.reset_password"].includes(operation);
     const startsAuth = (authChange && operation !== "auth.verify_email") || reset;
     const publicAuth = publicOperation || authChange || ["auth.send_verification_email", "auth.request_password_reset", "auth.reset_password", "auth.bot_config"].includes(operation);

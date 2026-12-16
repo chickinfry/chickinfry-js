@@ -398,6 +398,32 @@ if (process.argv[2]) {
     } finally { globalThis.fetch = originalFetch; Reflect.deleteProperty(globalThis, "localStorage"); }
   });
 
+  test("installs the session from OAuth email verification on an empty store", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "oauth-email-verify-"));
+    const verified = credential();
+    let business = 0;
+    globalThis.fetch = async (url, init) => {
+      const operation = new URL(String(url)).pathname;
+      if (operation === "/auth.verify_oauth_email") return Response.json(verified);
+      if (operation === "/probe.echo") {
+        business++;
+        assert.equal(new Headers(init?.headers).get("authorization"), "Bearer " + verified.access_token);
+        return Response.json({ok: true});
+      }
+      throw new Error("Unexpected operation " + operation);
+    };
+    try {
+      const create = () => new HttpTransport(origin, scoped("oauth", {persist: {dir}}));
+      const client = create();
+      await client.invokePublic("auth.verify_oauth_email", {attempt: randomUUID(), code: "123456"});
+      await client.invoke("probe.echo", {});
+      assert.equal(business, 1);
+      // A reopened client on the same store must also reach the protected operation.
+      await create().invoke("probe.echo", {});
+      assert.equal(business, 2);
+    } finally {globalThis.fetch = originalFetch; await rm(dir, {recursive: true});}
+  });
+
   test("installs an explicitly confirmed session and clears prior attempts on account switch", async () => {
     const dir = await mkdtemp(join(tmpdir(), "signup-switch-"));
     const first = credential(), second = credential();

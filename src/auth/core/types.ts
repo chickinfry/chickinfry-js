@@ -79,6 +79,8 @@ export interface AbuseLimitOptions {
 
 export interface AuthOptions {
   readonly signup?: "open" | "invite-only";
+  readonly oauth?: Record<string, unknown>;
+  readonly oauthPasswordEnabled?: boolean;
   readonly signupRateLimit?: SignupRateLimitOptions;
   readonly abuseLimits?: AbuseLimitOptions;
   readonly lookupEnv?: (name: string) => string | undefined;

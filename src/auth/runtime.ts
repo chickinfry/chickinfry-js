@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import { randomUUID } from "node:crypto";
+import { randomUUID, timingSafeEqual } from "node:crypto";
 import { createStore, encodeTimestampValue, cleanupBudgetMillis, type DatabasePort, type RuntimeStore } from "./store.js";
 import type { Store } from "./core/store.js";
 import { Flows } from "./core/flows.js";
@@ -10,17 +10,20 @@ import { resolveSignupRateLimit } from "./signup-rate-limit.js";
 import { resolveAbuseLimits } from "./abuse-limits.js";
 import { withTransactionState } from "./transaction.js";
 import { deliverAuthMail, type AuthMailIssuance } from "./private/mail-issuance.js";
+import { OAuthCallbackError, cancelOAuthFlow, completeOAuthWithStore, exchangeOAuthCode, handleOAuthCallback, oauthProviderConfig, pkceChallenge, requireOAuthMigration, startOAuth, type OAuthCallbackResult, type OAuthLinkOrigin, type OAuthProvider, type OAuthStart, type SignupConsent } from "./oauth.js";
+import { hashCode, hashToken as oauthHashToken, randomCode, verifyCode } from "./core/crypto.js";
 import { enrollTotpFactor, requireMfaMigration, verifyMfaFactor, type AuthMfaVerification } from "./private/mfa.js";
 import type { Tokens, BrowserSession, IdentityProvider, AuthUser, AuthActor, AuthOptions, SignupRateLimitOptions, SessionTransport, InviteSummary,
   AuthMailer, AuthMail, AuthMailTemplateInput, ActionTokenKind, Accepted, SignupAttempt, SignupHookResult, PendingAuthMail } from "./core/types.js";
 
 export { AuthError, normalizeEmail };
+export type { SignupConsent } from "./oauth.js";
 export type { SessionPolicy, Tokens, BrowserSession, IdentityProvider, AuthUser, AuthActor, AuthOptions, SignupRateLimitOptions, SessionTransport, InviteSummary,
   AuthMailer, AuthMail, AuthMailTemplateInput, ActionTokenKind, Accepted, SignupAttempt, SignupHookResult };
 
 export interface UserCreationHooks {
   checkSignup?(input: Readonly<{email: string}>): SignupHookResult | Promise<SignupHookResult>;
-  creating?(transaction: DatabasePort, user: AuthUser): Promise<SignupHookResult>;
+  creating?(transaction: DatabasePort, user: AuthUser, info?: {signupConsent?: SignupConsent}): Promise<SignupHookResult>;
   /**
    * Runs in the transaction that saves an email-verified signup request, before its mail is queued.
    * The attempt id is the one returned to the client. A thrown error or a rejection rolls the request back.
@@ -351,6 +354,227 @@ export class Auth {
     return tokens;
   }
 
+  private oauthOptions(): import("./oauth.js").OAuthOptions { return {projectId: this.options.projectId, lookupEnv: this.options.lookupEnv, ...(this.options.oauth ?? {})} as import("./oauth.js").OAuthOptions; }
+  /** The project id and allowed origins the OAuth policy resolves to; the route helper reads them without reaching into private options. */
+  oauthRouteInfo(): {projectId: string; origins: readonly string[]} {
+    const o = this.oauthOptions();
+    return {projectId: o.projectId ?? "", origins: o.origins ?? []};
+  }
+  async startOAuth(provider: OAuthProvider, input: {redirectTo?: string; requestUrl: string; intent?: string; codeChallenge?: string; inviteCode?: string; transport: SessionTransport; linkSessionId?: string; signupConsent?: SignupConsent}, callerIp?: string): Promise<OAuthStart> {
+    const opts = this.oauthOptions();
+    if (!input.redirectTo && !(opts.origins?.length)) throw new AuthError("origin_denied", 403);
+    await requireOAuthMigration(this.port);
+    await this.flows.rateLimitStart("oauth_start", callerIp);
+    let link: OAuthLinkOrigin | undefined;
+    if (input.intent === "link") {
+      // The session row keeps the version it was issued at, so a link never picks up the version a merge has just raised.
+      const session = input.linkSessionId ? await this.db.session(input.linkSessionId) : undefined;
+      if (!session) throw new AuthError("unauthenticated", 401);
+      link = {userId: session.userId, sessionVersion: session.userSessionVersion};
+    }
+    const started = await startOAuth(this.db, opts, provider, {...input, link});
+    this.scheduleCleanup(); return started;
+  }
+  async handleOAuthCallback(provider: OAuthProvider, input: {code: string; state: string; cookieState: string; requestUrl: string}, callerIp?: string): Promise<OAuthCallbackResult> {
+    const opts = {...this.oauthOptions(), signup: this.options.signup} as import("./oauth.js").OAuthOptions & {signup?: string};
+    const result = await handleOAuthCallback({db: this.db, opts: opts as any, port: this.port, now: () => this.now(), creating: async (port, user, info) => { await this.creating(port, user, info); }, committed: async user => { await this.created(user); },
+      attempted: async (providerID, subject) => { await this.flows.rateLimitIdentity(providerID, subject); },
+      gating: async (store, email) => { await this.oauthSignupGate(store, email); }}, provider, input);
+    if (result.kind !== "email_code_required") { this.scheduleCleanup(); return result; }
+    // Without a mailer no code can ever arrive, so the app gets the reason instead of a code screen.
+    if (!this.mailEnabled) throw new OAuthCallbackError(new AuthError(emailPolicy.unverifiedCode, emailPolicy.unverifiedStatus), result.redirectTo);
+    // The app opens on the code screen, so the first code leaves here, as it does for a password signup.
+    // The attempt is saved by now, so a failed send still returns it and the app can ask for another code.
+    try { await this.mailOAuthEmailCode(result.attempt!, callerIp); }
+    catch { try { console.error(JSON.stringify({cause: "oauth_email_code_failed"})); } catch {} }
+    return result;
+  }
+  async cancelOAuthFlow(provider: OAuthProvider, state: string, cookieState: string): Promise<{cancelled: {redirectTo: string | null} | null}> {
+    const cancelled = await cancelOAuthFlow(this.db, provider, state, cookieState, this.now());
+    this.scheduleCleanup(); return {cancelled};
+  }
+
+  /** New OAuth accounts pass the same registration gates a password signup applies. */
+  private async oauthSignupGate(store: Store, email: string): Promise<void> {
+    if (this.options.email?.verification === "required") await this.checkSignup(email);
+    await this.flows.rateLimitSignup(email, store);
+  }
+  async exchangeOAuthCode(code: string, transport: SessionTransport = "native", previousCredential = "", codeVerifier?: string): Promise<Tokens | BrowserSession> {
+    // The persisted challenge decides PKCE enforcement; caller-claimed transport never waives it.
+    return exchangeOAuthCode({db: this.db, port: this.port, now: () => this.now(), issue: (tx, user) => this.flows.issueForOAuth(tx, user, transport, previousCredential)}, code, codeVerifier) as Promise<Tokens | BrowserSession>;
+  }
+  async sendOAuthEmailCode(attempt: string, callerIp?: string): Promise<Accepted> {
+    const started = performance.now();
+    if (!this.mailEnabled) throw new AuthError("not_found", 404);
+    await this.mailOAuthEmailCode(attempt, callerIp);
+    return this.acceptedAfter(started);
+  }
+  /** Replaces the attempt's code and mails it, unless the attempt is gone, was mailed within a minute, or is over the mail budget. */
+  private async mailOAuthEmailCode(attempt: string, callerIp?: string): Promise<void> {
+    const row = await this.db.flowStateByHash(oauthHashToken(attempt));
+    if (!row || row.kind !== "oauth_email" || Date.parse(row.expiresAt) <= this.now()) return;
+    // Lock the attempt row first inside one transaction so concurrent resends and verifies serialize on the same row.
+    const prepared = await this.port.transaction(async port => {
+      const tx = createStore(port);
+      const locked = await tx.lockFlowStateById(row.id);
+      if (!locked || locked.kind !== "oauth_email" || Date.parse(locked.expiresAt) <= this.now()) return undefined;
+      let pending: any; try { pending = JSON.parse(locked.nonce); } catch { return undefined; }
+      const email = pending.email as string;
+      const failed = parseInt(String(pending.failed ?? "0"), 10) || 0;
+      if (failed >= 5) return undefined;
+      const lastSentAt = typeof pending.lastSentAt === "number" ? pending.lastSentAt : 0;
+      if (lastSentAt && this.now() - lastSentAt < 60_000) return undefined;
+      if (!(await this.flows.allowMail(email, callerIp, tx))) return undefined;
+      const previousCodeId = typeof pending.codeId === "string" ? pending.codeId : "";
+      if (previousCodeId) await tx.deleteFlowState(previousCodeId);
+      const code = randomCode();
+      const codeId = randomUUID();
+      const created = await tx.createFlowState({id: codeId, kind: "oauth_email_code", provider: locked.provider, stateHash: oauthHashToken(attempt + ":" + code), codeVerifier: hashCode(email, code), nonce: locked.nonce, redirectTo: locked.redirectTo, expiresAt: locked.expiresAt, createdAt: this.timestamp()});
+      pending.failed = 0;
+      pending.codeId = created.id;
+      pending.lastSentAt = this.now();
+      await tx.updateFlowState(locked.id, {nonce: JSON.stringify(pending)});
+      // Same issuance contract as password signup mail: committed code id, expiry, and current-code check at send time.
+      const expiresAt = locked.expiresAt; const attemptId = locked.id; const expectedCodeId = created.id; const expectedHash = created.codeVerifier;
+      return {kind: "email_verification" as const, to: email, token: code, issuance: {
+        id: created.id, expiresAt,
+        async isCurrent(db: RuntimeStore, now: number) {
+          if (Date.parse(expiresAt) <= now) return false;
+          const attemptRow = await db.flowStateByHash(oauthHashToken(attempt));
+          if (!attemptRow || attemptRow.id !== attemptId || Date.parse(attemptRow.expiresAt) <= now) return false;
+          let current: any; try { current = JSON.parse(attemptRow.nonce); } catch { return false; }
+          if (current.codeId !== expectedCodeId || parseInt(String(current.failed ?? "0"), 10) >= 5) return false;
+          const codeRow = await db.flowStateByHash(oauthHashToken(attempt + ":" + code));
+          return !!codeRow && codeRow.id === expectedCodeId && codeRow.codeVerifier === expectedHash && Date.parse(codeRow.expiresAt) > now;
+        },
+      }};
+    });
+    // Mail is sent only after the replacement code is committed.
+    if (prepared && !this.sendMail(prepared)) this.scheduleCleanup();
+  }
+  async verifyOAuthEmail(attempt: string, code: string, transport?: SessionTransport, previousCredential?: string, codeVerifier?: string): Promise<Tokens | BrowserSession>;
+  async verifyOAuthEmail(attempt: string, code: string, transport: "browser", previousCredential: string, codeVerifier?: string): Promise<BrowserSession>;
+  async verifyOAuthEmail(attempt: string, code: string, transport: SessionTransport = "native", previousCredential = "", codeVerifier?: string): Promise<Tokens | BrowserSession> {
+    const pendingRow = await this.db.flowStateByHash(oauthHashToken(attempt));
+    if (!pendingRow || pendingRow.kind !== "oauth_email" || Date.parse(pendingRow.expiresAt) <= this.now() || !/^[0-9]{6}$/.test(code ?? "")) throw new AuthError("invalid_code", 400);
+    // Lock the attempt row first inside one transaction so resend and verify cannot deadlock or race.
+    let created: AuthUser | undefined;
+    let outcome!: {exchangeCode: string; redirectTo: string | null; userId: string};
+    let wrongCode = false;
+    try {
+      await this.port.transaction(async port => {
+        const tx = createStore(port);
+        const locked = await tx.lockFlowStateById(pendingRow.id);
+        if (!locked || locked.kind !== "oauth_email" || Date.parse(locked.expiresAt) <= this.now()) throw new AuthError("invalid_code", 400);
+        let pending: any; try { pending = JSON.parse(locked.nonce); } catch { throw new AuthError("invalid_code", 400); }
+        const storedTransport: SessionTransport = pending.transport === "browser" ? "browser" : pending.transport === "native" ? "native" : transport;
+        const clientChallenge = typeof pending.clientCodeChallenge === "string" ? pending.clientCodeChallenge : "";
+        // Reject any transport mismatch before consuming codes or creating users, identities, or invite redemption.
+        if (storedTransport !== transport) throw new AuthError("invalid_code", 400);
+        if (storedTransport === "native" && !clientChallenge) throw new AuthError("invalid_code", 400);
+        const failed = parseInt(String(pending.failed ?? "0"), 10) || 0;
+        if (failed >= 5) throw new AuthError("invalid_code", 400);
+        const currentCodeId = typeof pending.codeId === "string" ? pending.codeId : "";
+        const codeRow = await tx.flowStateByHash(oauthHashToken(attempt + ":" + code));
+        const codeOk = !!currentCodeId && !!codeRow && codeRow.id === currentCodeId && verifyCode(pending.email, code, codeRow.codeVerifier);
+        if (!codeOk) {
+          const nextFailed = await tx.incrementFlowStateFailed(locked.id);
+          if (nextFailed >= 5) {
+            if (currentCodeId) await tx.deleteFlowState(currentCodeId);
+            await tx.consumeFlowState("oauth_email", oauthHashToken(attempt), this.timestamp());
+          }
+          wrongCode = true;
+          return;
+        }
+        // Native flows must prove the app PKCE verifier here; the issued one-time code is re-checked the same way at exchange_code.
+        if (storedTransport === "native") {
+          const supplied = codeVerifier ? pkceChallenge(codeVerifier) : "";
+          const a = Buffer.from(supplied); const b = Buffer.from(clientChallenge);
+          if (!codeVerifier || a.length !== b.length || !timingSafeEqual(a, b)) throw new AuthError("invalid_code", 400);
+        }
+        const cr = await tx.consumeFlowState("oauth_email_code", oauthHashToken(attempt + ":" + code), this.timestamp()); if (!cr) throw new AuthError("invalid_code", 400);
+        const pr = await tx.consumeFlowState("oauth_email", oauthHashToken(attempt), this.timestamp()); if (!pr) throw new AuthError("invalid_code", 400);
+        const provider = locked.provider as OAuthProvider;
+        const profile = {subject: pending.subject as string, email: pending.email as string, emailVerified: true, profile: pending.profile ?? {}};
+        const flowNonce = JSON.stringify({nonce: "", clientCodeChallenge: clientChallenge, ...(typeof pending.inviteCodeHash === "string" && pending.inviteCodeHash ? {inviteCodeHash: pending.inviteCodeHash} : {}), transport: storedTransport, ...(pending.signupConsent ? {signupConsent: pending.signupConsent} : {})});
+        const flow = {...pr, nonce: flowNonce, redirectTo: pending.redirectTo ?? pr.redirectTo};
+        const opts = {...this.oauthOptions(), signup: this.options.signup} as any;
+        const done = await completeOAuthWithStore(tx, provider, profile, flow as any, this.now(), opts, async (_s, user, info) => { created = user; await this.creating(port, user, info); }, {gating: async (store, email) => { await this.oauthSignupGate(store, email); }});
+        if (!done.out.exchangeCode) throw new AuthError("invalid_code", 400);
+        outcome = {exchangeCode: done.out.exchangeCode, redirectTo: done.out.redirectTo, userId: done.out.userId ?? ""};
+      });
+    } catch (error) { if (uniqueViolation(error)) throw new AuthError("identity_conflict", 409); throw error; }
+    if (wrongCode) throw new AuthError("invalid_code", 400);
+    // The host committed hook runs once the creation transaction commits; a later exchange failure must not skip it.
+    if (created) await this.created(created);
+    const verifier = codeVerifier ?? "";
+    if (transport === "browser") {
+      const exchanged = await this.exchangeOAuthCode(outcome.exchangeCode, "browser", previousCredential, verifier);
+      this.scheduleCleanup(); return exchanged;
+    }
+    const tokens = await this.exchangeOAuthCode(outcome.exchangeCode, "native", "", verifier) as Tokens;
+    this.scheduleCleanup(); return tokens;
+  }
+  async listIdentities(accessToken: string, transport: SessionTransport = "native") {
+    const session = await this.session(accessToken, transport);
+    const rows = await this.db.identitiesByUser(session.id);
+    return {identities: rows.map(r => ({provider: r.provider, subject: r.subject, email: r.email, email_verified: r.emailVerified, created_at: r.createdAt, last_sign_in_at: r.lastSignInAt}))};
+  }
+  async linkIdentity(accessToken: string, credential: unknown, transport: SessionTransport = "native", codeVerifier?: string) {
+    const session = await this.session(accessToken, transport);
+    const cred = credential as any;
+    const code = typeof cred?.code === "string" ? cred.code : typeof cred === "string" ? cred : "";
+    const verifier = typeof cred?.code_verifier === "string" ? cred.code_verifier : codeVerifier;
+    if (!code || !/^[A-Za-z0-9_-]{43}$/.test(code)) throw new AuthError("invalid_input", 400);
+    if (cred && (typeof cred.subject === "string" || typeof cred.provider === "string") && !cred.code) throw new AuthError("invalid_input", 400);
+    const peek = await this.db.flowStateByHash(oauthHashToken(code));
+    if (!peek || peek.kind !== "oauth_link") throw new AuthError("invalid_code", 400);
+    if (peek.codeVerifier) {
+      if (!verifier) throw new AuthError("invalid_code", 400);
+      const challenge = pkceChallenge(verifier);
+      const a = Buffer.from(challenge); const b = Buffer.from(peek.codeVerifier);
+      if (a.length !== b.length || !timingSafeEqual(a, b)) throw new AuthError("invalid_code", 400);
+    }
+    let verified: any; try { verified = JSON.parse(peek.nonce); } catch { throw new AuthError("invalid_code", 400); }
+    // The link code binds to the account that started the flow; any other session is rejected before the code is consumed.
+    if (verified.userId !== session.id) throw new AuthError("invalid_code", 400);
+    const nowIso = this.timestamp();
+    try {
+      return await this.port.transaction(async port => {
+        const tx = createStore(port);
+        const claimed = await tx.consumeFlowState("oauth_link", oauthHashToken(code), nowIso);
+        if (!claimed) throw new AuthError("invalid_code", 400);
+        const locked = await this.flows.lockSessionUser(tx, session.sessionId);
+        // The owner may have taken the account back after someone else started this link.
+        if (locked.sessionVersion !== verified.sessionVersion) throw new AuthError("invalid_code", 400);
+        const existing = await tx.getIdentity(verified.provider, verified.subject);
+        if (existing && existing.userId !== session.id) throw new AuthError("identity_conflict", 409);
+        if (!existing) await tx.createIdentityFull({provider: verified.provider, subject: verified.subject, userId: session.id, email: verified.email ?? null, emailVerified: verified.emailVerified === true, profile: JSON.stringify(verified.profile ?? {}), lastSignInAt: nowIso, createdAt: nowIso, updatedAt: nowIso});
+        return {linked: true, provider: verified.provider, subject: verified.subject};
+      });
+    } catch (error) { if (uniqueViolation(error)) throw new AuthError("identity_conflict", 409); throw error; }
+  }
+  async unlinkIdentity(accessToken: string, provider: string, subject: string, transport: SessionTransport = "native") {
+    const session = await this.session(accessToken, transport);
+    return this.port.transaction(async port => {
+      const tx = createStore(port);
+      const locked = await this.flows.lockSessionUser(tx, session.sessionId);
+      const rows = await tx.identitiesByUser(session.id);
+      const target = rows.find(r => r.provider === provider && r.subject === subject);
+      if (!target) throw new AuthError("not_found", 404);
+      // Count only usable sign-in methods: an enabled password row, plus identities on providers the host registered or whose start path is configured.
+      const started = new Set<string>((["github", "google"] as OAuthProvider[]).filter(p => {
+        try { oauthProviderConfig(this.oauthOptions(), p); return true; } catch { return false; }
+      }));
+      const configured = (id: string) => started.has(id) || this.flows.hasProvider(id);
+      const passwordUsable = this.options.oauthPasswordEnabled !== false && this.oauthOptions().passwordMethodEnabled !== false && !!locked.passwordHash;
+      const usable = (passwordUsable ? 1 : 0) + rows.filter(r => configured(r.provider)).length;
+      if (configured(target.provider) && usable <= 1) throw new AuthError("invalid_input", 400);
+      await tx.deleteIdentity(provider, subject);
+      return {unlinked: true};
+    });
+  }
+
   async inviteIssue(accessToken: string, id: string, email: string, transport: SessionTransport = "native"): Promise<InviteSummary & {code: string}> {
     id = inviteID(id);
     email = normalizeEmail(email);
@@ -408,9 +632,9 @@ export class Auth {
     catch { throw new AuthError("user_created_effect_failed", 500); }
   }
 
-  private async creating(port: DatabasePort, user: AuthUser): Promise<void> {
+  private async creating(port: DatabasePort, user: AuthUser, info?: {signupConsent?: SignupConsent}): Promise<void> {
     const hook = this.hooks.creating;
-    if (hook) await this.leasedHook(port, lease => hook.call(this.hooks, lease, user));
+    if (hook) await this.leasedHook(port, lease => hook.call(this.hooks, lease, user, info));
   }
 
   private async signupAttempting(port: DatabasePort, attempt: string): Promise<void> {
@@ -501,6 +725,8 @@ export class Auth {
       const session = await this.flows.commitSession(store, accessToken, transport);
       if (!session) throw new AuthError("invalid_token", 401);
       await requireMfaMigration(port);
+      // Without this lock a factor could be added after an account merge removed the old ones.
+      await this.flows.lockSessionUser(store, session.sessionId);
       // The rate limit row serializes factor changes across the user's sessions.
       await this.flows.limitMfaAttempts(session.id, store);
       return enrollTotpFactor(port, session.id, () => this.mfaVerifier());
@@ -599,8 +825,9 @@ export class Auth {
     return this.flows.describeDevice(code, callerIp, user?.id);
   }
 
-  async approveDeviceAuthorization(user: {id: string; authenticatedAt?: string | null}, code: string, callerIp?: string) {
-    return this.flows.approveDevice(user, code, callerIp);
+  async approveDeviceAuthorization(user: {id: string; sessionId: string; authenticatedAt?: string | null}, code: string, callerIp?: string) {
+    const candidate = await this.flows.prepareDeviceApproval(user, code, callerIp);
+    return this.port.transaction(port => this.flows.commitDeviceApproval(createStore(port), user, candidate));
   }
 
   async denyDeviceAuthorization(user: {id: string}, code: string, callerIp?: string) {
@@ -694,6 +921,17 @@ export class Auth {
           }
         }
       } catch { cleanupFailure("action_token"); }
+    }
+    if (!signal.aborted) await this.cleanupFlowStates(db, signal);
+  }
+
+  private async cleanupFlowStates(db: RuntimeStore, signal: AbortSignal): Promise<void> {
+    try {
+      signal.throwIfAborted();
+      await db.cleanupExpiredFlowStates(this.timestamp(), cleanupLimit);
+    } catch (error) {
+      if (error instanceof AuthError && error.code === "oauth_migration_required") return;
+      cleanupFailure("oauth_flow_state");
     }
   }
 

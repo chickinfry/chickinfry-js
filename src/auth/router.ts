@@ -1,8 +1,10 @@
 import { Auth, AuthError, type Tokens, type InviteSummary, type BrowserSession, type Accepted } from "./runtime.js";
+import { oauthCookie, oauthCookieName, parseOAuthCookie, oauthBindingSetCookie, parseOAuthBindingCookie, OAuthCallbackError, type OAuthCallbackResult, type OAuthProvider } from "./oauth.js";
 
 export const authOperations = ["auth.signup", "auth.signin", "auth.refresh", "auth.session", "auth.logout", "auth.identity",
   "auth.invite_issue", "auth.invite_list", "auth.invite_revoke",
   "auth.send_verification_email", "auth.verify_email", "auth.request_password_reset", "auth.reset_password",
+  "auth.exchange_code", "auth.send_oauth_email_code", "auth.verify_oauth_email", "auth.list_identities", "auth.link_identity", "auth.unlink_identity",
   "auth.start_device_authorization", "auth.describe_device_authorization", "auth.approve_device_authorization", "auth.deny_device_authorization", "auth.poll_device_authorization"];
 
 export function bearer(request: Request): string {
@@ -33,6 +35,29 @@ export async function invokeAuth(auth: Auth, operation: string, input: unknown, 
     return bearer(request);
   };
   switch (operation) {
+    case "auth.exchange_code": {
+      const code = text("code");
+      const verifier = Object.hasOwn(value, "code_verifier") ? text("code_verifier") : undefined;
+      if (browser) {
+        const {projectId} = auth.oauthRouteInfo();
+        const bound = parseOAuthBindingCookie(request.headers.get("cookie"), projectId, request.url) || verifier;
+        const r = await auth.exchangeOAuthCode(code, "browser", browser.credential, bound);
+        browser.headers.set("set-cookie", browserCookie(browser.cookieName, (r as BrowserSession).credential, (r as BrowserSession).cookieMaxAge));
+        browser.headers.append("set-cookie", oauthBindingSetCookie(projectId, request.url, "", 0));
+        return browserInfo(r as BrowserSession);
+      }
+      return tokens(await auth.exchangeOAuthCode(code, "native", "", verifier) as unknown as Tokens);
+    }
+    case "auth.send_oauth_email_code": return auth.sendOAuthEmailCode(text("attempt"), callerIp);
+    case "auth.verify_oauth_email": {
+      const attempt = text("attempt"); const code = text("code");
+      const verifier = Object.hasOwn(value, "code_verifier") ? text("code_verifier") : undefined;
+      if (browser) { const r = await auth.verifyOAuthEmail(attempt, code, "browser", browser.credential, verifier); browser.headers.set("set-cookie", browserCookie(browser.cookieName, (r as BrowserSession).credential, (r as BrowserSession).cookieMaxAge)); return browserInfo(r as BrowserSession); }
+      return tokens(await auth.verifyOAuthEmail(attempt, code, "native", "", verifier) as unknown as Tokens);
+    }
+    case "auth.list_identities": { const t = browser ? browser.credential : bearer(request); return auth.listIdentities(t, browser ? "browser" : "native"); }
+    case "auth.link_identity": { const t = browser ? browser.credential : bearer(request); const input = {code: text("code"), ...(Object.hasOwn(value, "code_verifier") ? {code_verifier: text("code_verifier")} : {})}; return auth.linkIdentity(t, input, browser ? "browser" : "native"); }
+    case "auth.unlink_identity": { const t = browser ? browser.credential : bearer(request); return auth.unlinkIdentity(t, text("provider"), text("subject"), browser ? "browser" : "native"); }
     case "auth.mfa_enroll": return auth.enrollMfa(managementToken(), browser ? "browser" : "native");
     case "auth.mfa_verify": return auth.verifyMfa(managementToken(), browser ? "browser" : "native",
       text("method"), text("code"), Object.hasOwn(value, "factor_id") ? text("factor_id") : undefined);
@@ -129,6 +154,65 @@ function summary(value: InviteSummary) {
     created_at: value.createdAt, expires_at: value.expiresAt};
 }
 
+/** Handles GET /auth/signin/<provider> and GET /auth/callback/<provider>. */
+export async function handleOAuthRoute(auth: Auth, request: Request, callerIp?: string): Promise<Response> {
+  if (request.method !== "GET") throw new AuthError("invalid_input", 400);
+  const url = new URL(request.url);
+  const start = /^\/auth\/signin\/(github|google)$/.exec(url.pathname);
+  const cb = /^\/auth\/callback\/(github|google)$/.exec(url.pathname);
+  const authOptions = auth.oauthRouteInfo();
+  const projectId = authOptions.projectId;
+  const headers = new Headers({"cache-control": "no-store", "referrer-policy": "no-referrer"});
+  if (start) {
+    const provider = start[1] as OAuthProvider;
+    const redirectTo = url.searchParams.get("redirect_to") ?? undefined;
+    const intent = url.searchParams.get("intent") === "link" ? "link" : undefined;
+    const codeChallenge = url.searchParams.get("code_challenge") ?? undefined;
+    const inviteCode = url.searchParams.get("invite_code") ?? undefined;
+    const termsVersion = url.searchParams.get("terms_version") ?? undefined;
+    const privacyVersion = url.searchParams.get("privacy_version") ?? undefined;
+    const signupConsent = termsVersion && privacyVersion ? {termsVersion, privacyVersion} : undefined;
+    // A code_challenge marks a native app flow; without one the top-level browser redirect is the browser flow.
+    const transport = codeChallenge ? ("native" as const) : ("browser" as const);
+    const linkSessionId = intent === "link" ? (await linkSession(auth, request, projectId)).sessionId : undefined;
+    const started = await auth.startOAuth(provider, {redirectTo, requestUrl: request.url, intent, codeChallenge, inviteCode, transport, linkSessionId, ...(signupConsent ? {signupConsent} : {})}, callerIp);
+    headers.set("location", started.redirectUrl);
+    headers.set("set-cookie", started.cookie);
+    return new Response(null, {status: 302, headers});
+  }
+  if (cb) {
+    const provider = cb[1] as OAuthProvider;
+    const code = url.searchParams.get("code") ?? "", state = url.searchParams.get("state") ?? "";
+    const cookieState = parseOAuthCookie(request.headers.get("cookie"), projectId, request.url);
+    // Every outcome after the state is consumed returns to the app; the query is added without touching a fragment.
+    const returnToApp = (redirectTo: string | null, query: Record<string, string>) => {
+      const origin = authOptions.origins[0];
+      if (!redirectTo && !(origin && URL.canParse(origin))) throw new AuthError("origin_denied", 403);
+      const target = new URL(redirectTo ?? new URL(origin!).origin + "/");
+      for (const [name, value] of Object.entries(query)) target.searchParams.set(name, value);
+      headers.append("set-cookie", oauthCookie(oauthCookieName(projectId, request.url), "", 0));
+      headers.set("location", target.toString());
+      return new Response(null, {status: 302, headers});
+    };
+    if (!code && url.searchParams.has("error")) {
+      const {cancelled} = await auth.cancelOAuthFlow(provider, state, cookieState);
+      if (!cancelled) throw new AuthError("invalid_state", 400);
+      return returnToApp(cancelled.redirectTo, {oauth_error: "cancelled"});
+    }
+    let result: OAuthCallbackResult;
+    try { result = await auth.handleOAuthCallback(provider, {code, state, cookieState, requestUrl: request.url}, callerIp); }
+    catch (error) {
+      if (!(error instanceof OAuthCallbackError)) throw error;
+      return returnToApp(error.redirectTo, {oauth_error: error.code});
+    }
+    if (result.kind === "email_code_required") return returnToApp(result.redirectTo, {oauth_attempt: result.attempt ?? "", oauth_email: result.email ?? ""});
+    if (result.kind === "link") return returnToApp(result.redirectTo, {link_code: result.linkCode ?? "", intent: "link"});
+    if (result.exchangeBinding) headers.append("set-cookie", oauthBindingSetCookie(projectId, request.url, result.exchangeBinding));
+    return returnToApp(result.redirectTo, {code: result.exchangeCode ?? ""});
+  }
+  throw new AuthError("not_found", 404);
+}
+
 function tokens(value: Tokens) {
   return {access_token: value.accessToken, refresh_token: value.refreshToken,
     expires_at: value.expiresAt, refresh_expires_at: value.refreshExpiresAt,
@@ -139,6 +223,19 @@ async function authenticatedUser(auth: Auth, browser: BrowserRequest | undefined
   if (browser) return auth.session(browser.credential, "browser");
   if (!request.headers.has("authorization")) throw new AuthError("unauthenticated", 401);
   return auth.session(bearer(request));
+}
+
+/** A link start binds to the signed-in account: a bearer token or the browser session cookie. */
+async function linkSession(auth: Auth, request: Request, projectId: string) {
+  if (request.headers.has("authorization")) return auth.session(bearer(request));
+  if (/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(projectId)) {
+    const name = `__Host-chik_session_${projectId.toLowerCase()}`;
+    const match = (request.headers.get("cookie") ?? "").split(";").map(item => item.trim())
+      .find(item => item.split("=", 1)[0] === name);
+    const credential = match?.slice(name.length + 1) ?? "";
+    if (credential) return auth.session(credential, "browser");
+  }
+  throw new AuthError("unauthenticated", 401);
 }
 
 export interface BrowserRequest {

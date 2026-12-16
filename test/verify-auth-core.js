@@ -48,7 +48,7 @@ test("core imports stay inside the core and approved crypto primitives", async (
       assert.ok(target.startsWith(root + sep), `Forbidden core import: ${relative(root, file)} -> ${name}`);
     }
   }
-  const repositories = ["database", "database-mfa"].map(name => resolve(`src/auth/private/${name}.ts`));
+  const repositories = ["database", "database-mfa", "oauth-store"].map(name => resolve(`src/auth/private/${name}.ts`));
   const store = resolve("src/auth/store.ts");
   const mfaAdapter = resolve("src/auth/private/mfa.ts");
   for (const file of await sources(resolve("src/auth"))) {
@@ -57,7 +57,7 @@ test("core imports stay inside the core and approved crypto primitives", async (
       const target = resolve(dirname(file), name).replace(/\.js$/, ".ts");
       assert.ok(!["pg", "pg-" + "cloud" + "flare"].includes(name)
         && ![resolve("src/orm.ts"), resolve("src/postgres.ts")].includes(target)
-        && (!repositories.includes(target) || file === mfaAdapter),
+        && (!repositories.includes(target) || file === mfaAdapter || file === resolve("src/auth/oauth.ts")),
         `ORM import outside auth adapter: ${relative(resolve("src/auth"), file)}`);
     }
   }

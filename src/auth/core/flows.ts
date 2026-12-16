@@ -49,6 +49,8 @@ export class Flows {
     }
   }
 
+  hasProvider(id: string): boolean { return this.providers.has(id); }
+
   async prepareSignup(email: string, password: string, inviteCode: string) {
     email = normalizeEmail(email);
     validatePassword(password, this.passwordMinLength);
@@ -217,15 +219,21 @@ export class Flows {
     }
     if (!await tx.consumeActionToken(row.id, "email_verification", this.timestamp())) return undefined;
     const verifiedAt = this.timestamp();
-    await tx.markEmailVerified(user.id, verifiedAt);
+    await this.proveAddress(tx, user, verifiedAt);
     return this.issue(tx, {...user, emailVerifiedAt: verifiedAt}, transport, verifiedAt, previousCredential);
   }
 
   async commitPasswordReset(tx: Store, input: Awaited<ReturnType<Flows["preparePasswordReset"]>>) {
     await this.consumeActionToken(tx, input.row, "password_reset");
-    await tx.resetPassword(input.row.userId, input.passwordHash);
     const user = await tx.user(input.row.userId);
-    if (user?.emailVerifiedAt === null) await tx.markEmailVerified(user.id, this.timestamp());
+    await tx.resetPassword(input.row.userId, input.passwordHash);
+    if (user?.emailVerifiedAt === null) await this.proveAddress(tx, user, this.timestamp());
+  }
+
+  /** Whoever chose the password had not proved the address until now, so sign-in they linked must not outlive the proof. */
+  private async proveAddress(tx: Store, user: AppAuthUsersRow, at: string) {
+    if (user.passwordHash !== null) await tx.deleteIdentities(user.id);
+    await tx.markEmailVerified(user.id, at);
   }
 
   private async consumeActionToken(tx: Store, row: Awaited<ReturnType<Flows["prepareAction"]>>, kind: ActionTokenKind) {
@@ -304,6 +312,8 @@ export class Flows {
       ? await tx.user(stored.userId)
       : await tx.createUser(email, null);
     if (!user || user.disabledAt !== null) throw new AuthError("invalid_credentials", 401);
+    // Reading the identity again after the account catches a merge that removed it and raised the session version.
+    if (stored && (await tx.identity(providerID, identity.subject))?.userId !== user.id) throw new AuthError("invalid_credentials", 401);
     if (!stored) {
       if (invite) await tx.updateInvite(invite.id, {redeemedAt: this.timestamp(), redeemedBy: user.id});
       await tx.createIdentity(providerID, identity.subject, user.id);
@@ -312,10 +322,15 @@ export class Flows {
     return this.issue(tx, user, transport, authenticatedAt, previousCredential);
   }
 
+  async rateLimitStart(action: "device_start" | "oauth_start", callerIp?: string): Promise<void> {
+    // Everyone in one office signs in from the same address, so only device starts use the per-caller budget.
+    await this.rateLimit(action, callerIp ? "ip:" + callerIp : "shared",
+      callerIp && action === "device_start" ? devicePolicy.startMaximum : devicePolicy.sharedStartMaximum, devicePolicy.startWindowMillis);
+  }
+
   async startDevice(input: {deviceName?: unknown}, callerIp?: string): Promise<DeviceAuthorization> {
     const name = deviceName(input.deviceName);
-    await this.rateLimit("device_start", callerIp ? "ip:" + callerIp : "shared",
-      callerIp ? devicePolicy.startMaximum : devicePolicy.sharedStartMaximum, devicePolicy.startWindowMillis);
+    await this.rateLimitStart("device_start", callerIp);
     const deviceCode = randomToken();
     let userCode: string;
     do {
@@ -365,23 +380,24 @@ export class Flows {
     return candidate;
   }
 
-  async approveDevice(user: {id: string; authenticatedAt?: string | null}, code: string, callerIp?: string): Promise<DeviceApproval> {
-    return this.decideDevice(user, code, "approved", callerIp);
+  async prepareDeviceApproval(user: {id: string}, code: string, callerIp?: string): Promise<AppAuthDeviceRequestsRow> {
+    return this.lookupDevice(code, callerIp, user.id);
+  }
+
+  async commitDeviceApproval(tx: Store, user: {id: string; sessionId: string; authenticatedAt?: string | null}, candidate: AppAuthDeviceRequestsRow): Promise<DeviceApproval> {
+    await this.lockSessionUser(tx, user.sessionId);
+    return this.decideDevice(tx, candidate, {status: "approved", userId: user.id, approvedAt: this.timestamp(), authenticatedAt: user.authenticatedAt ?? null});
   }
 
   async denyDevice(user: {id: string}, code: string, callerIp?: string): Promise<DeviceApproval> {
-    return this.decideDevice(user, code, "denied", callerIp);
+    return this.decideDevice(this.db, await this.lookupDevice(code, callerIp, user.id), {status: "denied"});
   }
 
-  private async decideDevice(user: {id: string; authenticatedAt?: string | null}, code: string, status: "approved" | "denied", callerIp?: string): Promise<DeviceApproval> {
-    const candidate = await this.lookupDevice(code, callerIp, user.id);
-    const now = this.timestamp();
-    const values = status === "approved"
-      ? {status, userId: user.id, approvedAt: now, authenticatedAt: user.authenticatedAt ?? null}
-      : {status};
-    const updated = await this.db.updatePendingDeviceRequest(candidate.id, now, values);
+  private async decideDevice(db: Store, candidate: AppAuthDeviceRequestsRow,
+    values: {status: "denied"} | {status: "approved"; userId: string; approvedAt: string; authenticatedAt: string | null}): Promise<DeviceApproval> {
+    const updated = await db.updatePendingDeviceRequest(candidate.id, this.timestamp(), values);
     if (!updated) throw new AuthError("device_code_used", 400);
-    return {status, expiresAt: candidate.expiresAt};
+    return {status: values.status, expiresAt: candidate.expiresAt};
   }
 
   async pollDevice(deviceCode: string, callerIp?: string): Promise<{candidate: AppAuthDeviceRequestsRow; userId: string}> {
@@ -562,6 +578,14 @@ export class Flows {
     return row;
   }
 
+  /** Locks the account at the version this session was issued for, so a revocation cannot land between the session check and the write. */
+  async lockSessionUser(tx: Store, sessionId: string): Promise<AppAuthUsersRow> {
+    const session = await tx.session(sessionId);
+    const user = session && await tx.lockUser(session.userId, session.userSessionVersion);
+    if (!user) throw new AuthError("invalid_token", 401);
+    return user;
+  }
+
   private lockSession(tx: Store, candidate: AppAuthSessionsRow | null | undefined, tokenHash?: string): Promise<AppAuthSessionsRow | undefined> {
     if (!candidate) return Promise.resolve(undefined);
     return tx.lockSession(candidate.id, tokenHash);
@@ -592,6 +616,8 @@ export class Flows {
     return {id: user.id, email: user.email, sessionId: session.id, authenticatedAt: session.authenticatedAt, expiresAt, emailVerified: user.emailVerifiedAt !== null};
   }
 
+  async issueForOAuth(tx: Store, user: AppAuthUsersRow, transport: SessionTransport, previousCredential = ""): Promise<Tokens | BrowserSession> { return this.issue(tx, user, transport, this.timestamp(), previousCredential); }
+
   private async issue(tx: Store, user: AppAuthUsersRow, transport: SessionTransport, authenticatedAt: string | null, previousCredential = ""): Promise<Tokens | BrowserSession> {
     if (this.options.email?.verification === "required" && !emailSigninAllowed(user.emailVerifiedAt)) {
       throw new AuthError(emailPolicy.unverifiedCode, emailPolicy.unverifiedStatus);
@@ -619,14 +645,14 @@ export class Flows {
 
   private timestamp(): string { return new Date(this.now()).toISOString(); }
 
-  private async rateLimitSignup(email: string): Promise<void> {
+  async rateLimitSignup(email: string, db = this.db): Promise<void> {
     const {signal, max, windowSeconds} = this.signupRateLimit;
-    if (signal !== "off") await this.rateLimit("signup", signal === "email" ? email : "signup:global", max, windowSeconds * 1_000);
+    if (signal !== "off") await this.rateLimit("signup", signal === "email" ? email : "signup:global", max, windowSeconds * 1_000, db);
   }
 
-  private async rateLimitIdentity(providerID: string, subject: string): Promise<void> {
+  async rateLimitIdentity(providerID: string, subject: string, db = this.db): Promise<void> {
     const {defaultMax, defaultWindowSeconds} = this.abuseLimits;
-    await this.rateLimit("identity", `${providerID}:${subject}`, defaultMax, defaultWindowSeconds * 1_000);
+    await this.rateLimit("identity", `${providerID}:${subject}`, defaultMax, defaultWindowSeconds * 1_000, db);
   }
 
   async limitMfaAttempts(userId: string, tx: Store): Promise<void> {

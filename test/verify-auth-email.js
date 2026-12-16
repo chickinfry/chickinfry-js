@@ -561,7 +561,7 @@ test("two-step email authentication preserves privacy and atomic state on Postgr
     acceptedSignup(await signup(address, replacement));
     await tick();
     assert.equal(mail.length, count);
-    const after = await pending(address);
+    const after = await db.appAuthSignupRequests.findById({id: before.id});
     assert.ok(before.codeHash === after.codeHash && before.passwordHash === after.passwordHash);
     assert.equal((await verify(code)).emailVerified, true);
   });

@@ -93,6 +93,10 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 	// Recreate the applied ledger before the authentication-time upgrade.
 	features := slices.Sorted(maps.Keys(module.Features))
 	for _, feature := range features {
+		// Projects without Google or GitHub sign-in never get these tables; they are added below.
+		if feature == "oauth" {
+			continue
+		}
 		for _, step := range module.Features[feature] {
 			if step.Name == "authenticated_at" {
 				continue
@@ -198,10 +202,10 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 	if replay, err := postgresql.PlanWithAuth(t.Context(), runtimeConnection, contract.DatabaseSchema{}, auth); err != nil || replay.Changed {
 		t.Fatalf("authentication-time migration did not converge: %v", err)
 	}
-	for _, script := range []string{
-		"verify-sessions.js", "verify-invites.js", "verify-postgres.js", "verify-signup-hook.js",
-		"verify-auth-email.js", "verify-auth-runtime.js", "verify-auth-device.js", "verify-queue-runtime.js",
-	} {
+	oauthURL := *runtimeURL
+	oauthURL.Path = "/chik_oauth"
+	oauthConnection := oauthURL.String()
+	runScript := func(script string) {
 		t.Run(script, func(t *testing.T) {
 			command := exec.CommandContext(
 				t.Context(),
@@ -214,6 +218,7 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 			command.Env = append(os.Environ(),
 				"CHIK_TEST_DATABASE_URL="+connection,
 				"CHIK_TEST_RUNTIME_DATABASE_URL="+runtimeConnection,
+				"CHIK_TEST_OAUTH_DATABASE_URL="+oauthConnection,
 				"CHIK_TEST_LEGACY_AUTH_SESSION="+legacyCredential,
 				"CHIK_TEST_DATABASE_CA="+cert,
 				"CHIK_TEST_DATABASE_KEY="+key,
@@ -242,4 +247,28 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 			}
 		})
 	}
+	for _, script := range []string{
+		"verify-sessions.js", "verify-invites.js", "verify-postgres.js", "verify-signup-hook.js",
+		"verify-auth-email.js", "verify-auth-runtime.js", "verify-auth-device.js", "verify-queue-runtime.js",
+	} {
+		runScript(script)
+	}
+	// Add Google and GitHub sign-in to the project above, and start another project with only those and passwords.
+	run("docker", "exec", "-u", "postgres", container, "psql", "-U", "chik", "-d", "postgres",
+		"-v", "ON_ERROR_STOP=1", "-c", "CREATE DATABASE chik_oauth")
+	for database, auth := range map[string]contract.Auth{
+		connection: {Core: true, MFA: true, Methods: []string{
+			contract.AuthMethodDevice, contract.AuthMethodEmailPassword, contract.AuthMethodGitHub, contract.AuthMethodGoogle}},
+		oauthConnection: {Core: true, Methods: []string{
+			contract.AuthMethodEmailPassword, contract.AuthMethodGitHub, contract.AuthMethodGoogle}},
+	} {
+		plan, err := postgresql.PlanWithAuth(t.Context(), database, contract.DatabaseSchema{}, auth)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if result, err := postgresql.ApplyWithAuth(t.Context(), database, contract.DatabaseSchema{}, plan.Digest, auth); err != nil || !result.Applied {
+			t.Fatalf("provider sign-in migration was not applied: %v", err)
+		}
+	}
+	runScript("verify-auth-oauth.js")
 }
