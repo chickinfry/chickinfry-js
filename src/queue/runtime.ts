@@ -1,5 +1,5 @@
 import { findFirstPartitionHead, findFirstValues, insertIfAbsent, type PartitionHeadCondition } from "../orm-internal.js";
-import { and, createDatabase, or, type AppQueueMessagesRow, type Database, type DatabasePort } from "./private/database.js";
+import { and, createDatabase, or, type AppQueueMessagesInsert, type AppQueueMessagesRow, type Database, type DatabasePort } from "./private/database.js";
 
 /** The result of {@link enqueue}: the message ID, or why the message was not stored. */
 export type EnqueueResult = { readonly id: string } | { readonly error: "invalid_argument" | "conflict" };
@@ -34,8 +34,8 @@ function digestID(digest: Uint8Array): string {
  * A message with an idempotency key gets an ID derived from that key, so a concurrent send with the same
  * key waits for the first transaction instead of aborting the caller's transaction on a unique violation.
  * A key is remembered while its message is stored, including while kept as failed; call {@link retryFailed}
- * to run a failed message again. Messages of one ordering key created within the same millisecond are ordered
- * by their ID.
+ * to run a failed message again. Messages of one ordering key are claimed in the order the database assigned
+ * their send sequence, which follows the order in which sends were stored.
  */
 export async function enqueue(port: DatabasePort, message: unknown, now = Date.now()): Promise<EnqueueResult> {
   if (message === null || typeof message !== "object" || Array.isArray(message)) return { error: "invalid_argument" };
@@ -123,7 +123,7 @@ const invalidTarget = "A failed-message target names up to 1000 messages, or eve
 /** Matches unkeyed messages or the earliest non-failed message of each ordering key. */
 const activeOrderingHead: PartitionHeadCondition<AppQueueMessagesRow> = {
   partitionKey: "orderingKey",
-  partitionOrder: ["createdAt", "id"],
+  partitionOrder: ["sendSeq", "id"],
   siblingWhere: c => c.failedAt.isNull(),
 };
 
@@ -340,19 +340,28 @@ async function failedRows(tx: Database, target: FailedTarget): Promise<AppQueueM
 export async function retryFailed(port: DatabasePort, target: FailedTarget, now = Date.now()): Promise<number> {
   const at = new Date(now).toISOString();
   return changeFailed(port, target, async (tx, row) => {
-    let createdAt = at;
-    if (row.orderingKey !== null) {
-      const [latest] = await tx.appQueueMessages.findMany({
-        where: c => and(c.orderingKey.eq(row.orderingKey!), c.failedAt.isNull()),
-        orderBy: c => c.createdAt.desc(),
-        limit: 1,
-      });
-      if (latest) {
-        createdAt = new Date(Math.max(now, Date.parse(latest.createdAt) + 1)).toISOString();
-      }
-    }
-    return Boolean(await tx.appQueueMessages.updateIf({ id: row.id },
-      c => c.failedAt.isNotNull(), { attempts: 0, failedAt: null, availableAt: at, createdAt, leasedUntil: null, lastErrorCode: null }));
+    // A failed row keeps its send sequence when it is revived, so it would claim ahead of later messages of its
+    // key. Replace it with a fresh row so the database assigns a sequence behind them, as the createdAt bump did.
+    // The revival condition is rechecked on the fresh row's still-failed predecessor inside this transaction, and
+    // the delete and insert commit together, so a concurrent delete or retry cannot resurrect it twice.
+    const revived = await tx.appQueueMessages.updateIf({ id: row.id },
+      c => c.failedAt.isNotNull(), { attempts: 0, failedAt: null, availableAt: at, createdAt: at, leasedUntil: null, lastErrorCode: null });
+    if (!revived || row.orderingKey === null) return Boolean(revived);
+    const [latest] = await tx.appQueueMessages.findMany({
+      where: c => and(c.id.ne(row.id), c.orderingKey.eq(row.orderingKey!), c.failedAt.isNull()),
+      orderBy: c => c.sendSeq.desc(),
+      limit: 1,
+    });
+    if (!latest || revived.sendSeq > latest.sendSeq) return true;
+    const fresh: AppQueueMessagesInsert = {
+      attempts: 0, availableAt: at, contentHash: revived.contentHash, createdAt: at, failedAt: null,
+      fence: revived.fence, id: revived.id, idempotencyKey: revived.idempotencyKey, input: revived.input,
+      lastErrorCode: null, leasedUntil: null, maxRetries: revived.maxRetries,
+      operation: revived.operation, orderingKey: revived.orderingKey,
+    };
+    await tx.appQueueMessages.delete({ id: row.id });
+    await tx.appQueueMessages.insert(fresh);
+    return true;
   });
 }
 

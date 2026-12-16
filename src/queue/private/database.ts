@@ -20,6 +20,7 @@ export interface AppQueueMessagesRow {
   readonly maxRetries: number;
   readonly operation: string;
   readonly orderingKey: string | null;
+  readonly sendSeq: number;
 }
 
 export interface AppQueueMessagesInsert {
@@ -37,6 +38,7 @@ export interface AppQueueMessagesInsert {
   readonly maxRetries: number;
   readonly operation: string;
   readonly orderingKey?: string | null;
+  readonly sendSeq?: number;
 }
 
 export interface AppQueueMessagesUpdate {
@@ -53,6 +55,7 @@ export interface AppQueueMessagesUpdate {
   readonly maxRetries?: number;
   readonly operation?: string;
   readonly orderingKey?: string | null;
+  readonly sendSeq?: number;
 }
 
 
@@ -135,6 +138,11 @@ export const appQueueMessagesTable = defineTable<AppQueueMessagesRow>({
       encode: (value) => encodeValue("string", true, value),
       decode: (value) => decodeValue("string", true, value) as string | null,
     },
+    sendSeq: {
+      databaseName: "send_seq",
+      encode: (value) => encodeValue("bigint", false, value),
+      decode: (value) => decodeValue("bigint", false, value) as number,
+    },
   },
   constraints: {
     attempts: { unique: false, references: "" },
@@ -151,6 +159,7 @@ export const appQueueMessagesTable = defineTable<AppQueueMessagesRow>({
     maxRetries: { unique: false, references: "" },
     operation: { unique: false, references: "" },
     orderingKey: { unique: false, references: "" },
+    sendSeq: { unique: false, references: "" },
   },
 });
 

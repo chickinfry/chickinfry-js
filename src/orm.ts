@@ -809,6 +809,25 @@ export function encodeIntegerValue(value: number | null): unknown {
   return value;
 }
 
+/** Encodes a bigint column value: a safe-range integer number. */
+export function encodeBigIntValue(value: number | null): unknown {
+  if (value === null) return null;
+  if (!Number.isSafeInteger(value)) throw new Error("BigInt values must be safe integers.");
+  return value;
+}
+
+export function decodeBigIntValue(value: unknown): number {
+  // Database drivers may return 64-bit integers as decimal strings, so accept canonical safe-integer strings as well as numbers.
+  if (typeof value === "string") {
+    if (!/^-?(?:0|[1-9][0-9]*)$/.test(value)) throw new Error("Database bigint values must decode to safe integers.");
+    const decoded = Number(value);
+    if (!Number.isSafeInteger(decoded) || String(decoded) !== value) throw new Error("Database bigint values must decode to safe integers.");
+    return decoded;
+  }
+  if (!Number.isSafeInteger(value)) throw new Error("Database bigint values must decode to safe integers.");
+  return value as number;
+}
+
 export function decodeIntegerValue(value: unknown): number {
   if (typeof value !== "number" || !Number.isInteger(value) || value < -2147483648 || value > 2147483647) {
     throw new Error("Database integer values must decode to signed 32-bit integers.");
@@ -872,6 +891,9 @@ export function encodeValue(kind: string, nullable: boolean, value: unknown): un
     case "integer":
       if (typeof value !== "number") throw new Error("An integer column requires a number.");
       return encodeIntegerValue(value);
+    case "bigint":
+      if (typeof value !== "number") throw new Error("A bigint column requires a number.");
+      return encodeBigIntValue(value);
     case "date":
       if (typeof value !== "string") throw new Error("A date column requires a string.");
       return encodeDateValue(value);
@@ -884,5 +906,12 @@ export function encodeValue(kind: string, nullable: boolean, value: unknown): un
 
 /** Decodes database values without changing date or timestamp precision. */
 export function decodeValue(kind: string, nullable: boolean, value: unknown): unknown {
+  if (kind === "bigint") {
+    if (value === null) {
+      if (!nullable) throw new Error("A non-null column cannot accept null.");
+      return null;
+    }
+    return decodeBigIntValue(value);
+  }
   return encodeValue(kind, nullable, value);
 }

@@ -1,5 +1,5 @@
 import {strict as assert} from "node:assert";
-import {MissingMutationTargetError, Repository, defineTable, encodeValue, or} from "../src/orm.js";
+import {MissingMutationTargetError, Repository, decodeBigIntValue, decodeValue, defineTable, encodeBigIntValue, encodeValue, or} from "../src/orm.js";
 import type {DatabasePort, Filter} from "../src/orm.js";
 import {insertIfAbsent} from "../src/auth/host.js";
 import {findFirstPartitionHead, findFirstValues} from "../src/orm-internal.js";
@@ -145,4 +145,15 @@ assert.deepEqual(parameters, [1]);
 await assert.rejects(findFirstPartitionHead(strictRepo, {head: undefined as never, orderBy: c => c.id.asc()}), /Partition head condition must be an object\./);
 await assert.rejects(findFirstPartitionHead(strictRepo, {head: {partitionKey: "note", partitionOrder: []}, orderBy: c => c.id.asc()}), /partition order/);
 await assert.rejects(findFirstValues(strictRepo, {}), /at least one query/);
+assert.equal(decodeBigIntValue(1), 1);
+assert.equal(decodeBigIntValue("1"), 1);
+assert.equal(decodeBigIntValue("-1"), -1);
+assert.equal(decodeBigIntValue("9007199254740991"), 9007199254740991);
+assert.equal(decodeValue("bigint", false, "42"), 42);
+assert.equal(decodeValue("bigint", true, null), null);
+assert.equal(encodeBigIntValue(42), 42);
+for (const bad of ["1.5", "01", "9007199254740992", "", " 1", "+1", "1e3", null, undefined, 1.5] as const) {
+  assert.throws(() => decodeBigIntValue(bad), /safe integers/);
+}
+assert.throws(() => decodeValue("bigint", false, null), /non-null/);
 await assert.rejects(findFirstValues(strictRepo, {bad: {column: "missing" as never, orderBy: c => c.id.asc()}}), /Unknown first-value column/);

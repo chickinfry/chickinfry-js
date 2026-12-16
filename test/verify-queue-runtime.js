@@ -3,8 +3,10 @@ import test from "node:test";
 import { claim, deleteFailed, enqueue, errorCodeOfResponse, errorCodeOfThrown, finish, listFailed, pendingUntil, pruneFailed, releaseClaim, retryFailed } from "@chickinfry/chickinfry/queue/runtime";
 
 // Stores rows by primary key and answers the insert, insert-if-absent and lookup statements the ORM sends.
+// The memory port assigns send_seq on insert, as the identity column does in PostgreSQL.
 function memory() {
   const rows = new Map();
+  let seq = 0;
   return {
     rows,
     async query(sql, params) {
@@ -15,6 +17,7 @@ function memory() {
           if (sql.includes("on conflict")) return [];
           throw Object.assign(new Error("duplicate key"), {code: "23505"});
         }
+        if (!Object.hasOwn(row, "send_seq")) row.send_seq = ++seq;
         rows.set(row.id, row);
         return [row];
       }
@@ -101,16 +104,16 @@ const url = process.env.CHIK_TEST_DATABASE_URL;
 const minute = 60_000;
 const day = 24 * 60 * minute;
 
-// The same columns, types and indexes as the queue schema the compiler owns.
+// The same columns, types and indexes as the queue schema the compiler owns, send_seq included.
 async function queue(t) {
   const {createPostgresPort} = await import("../internal/database/dist/postgres.js");
   const port = createPostgresPort(url);
   await port.query("drop table if exists app_queue_messages", []);
   await port.query("create table app_queue_messages (id uuid primary key, operation text not null, input text not null, content_hash text not null," +
-    " idempotency_key text unique, ordering_key text, max_retries integer not null, attempts integer not null, fence integer not null," +
+    " idempotency_key text unique, ordering_key text, send_seq bigint generated always as identity not null, max_retries integer not null, attempts integer not null, fence integer not null," +
     " available_at timestamptz not null, leased_until timestamptz, failed_at timestamptz, last_error_code text, created_at timestamptz not null)", []);
   for (const [name, columns] of [["app_queue_messages_available", "(available_at, id)"],
-    ["app_queue_messages_ordering", "(ordering_key, created_at, id)"], ["app_queue_messages_failed", "(failed_at, id)"]]) {
+    ["app_queue_messages_ordering", "(ordering_key, send_seq, id)"], ["app_queue_messages_failed", "(failed_at, id)"]]) {
     await port.query("create index " + name + " on app_queue_messages " + columns, []);
   }
   t.after(async () => {
@@ -121,7 +124,7 @@ async function queue(t) {
 }
 
 const row = async (port, id) => (await port.query(
-  "select attempts, fence, available_at, leased_until, failed_at, last_error_code, created_at from app_queue_messages where id = $1", [id]))[0];
+  "select attempts, fence, available_at, leased_until, failed_at, last_error_code, created_at, send_seq from app_queue_messages where id = $1", [id]))[0];
 const count = async port => (await port.query("select count(*)::int as count from app_queue_messages", []))[0].count;
 
 // Counts every SQL statement issued through a port, including statements inside transactions.
@@ -333,6 +336,8 @@ test("failed messages can be listed, run again behind their key, and deleted", {
   const retried = await row(port, sent[0]);
   assert.deepEqual([retried.attempts, retried.fence, retried.failed_at, retried.leased_until, retried.last_error_code,
     Date.parse(retried.available_at), Date.parse(retried.created_at)], [0, 1, null, null, null, now, now]);
+  // pg returns bigint identity values as decimal strings; the raw row keeps that shape.
+  assert.match(String(retried.send_seq), /^-?(?:0|[1-9][0-9]*)$/);
   now += 1000;
   // Running b again moves it behind a, which was set to run again earlier.
   assert.equal(await retryFailed(port, {ids: [sent[1]]}, now), 1);
@@ -510,4 +515,36 @@ test("pendingUntil reads every wake source in one snapshot so a concurrent unkey
   assert.equal(await pendingUntil(retrying, now + 10), now + 10 + minute);
   assert.equal(reads, 1);
   assert.equal(await pendingUntil(port, now + 10), now + 10 + minute);
+});
+
+test("same-key messages in one millisecond claim in send order even when IDs sort the other way", {skip: !url, timeout: 120000}, async t => {
+  const port = await queue(t);
+  const now = Date.UTC(2026, 11, 9);
+  // Two keyed messages share one createdAt. The later send gets the smaller test ID, so [createdAt, id] order
+  // would claim it first. The database assigns send_seq in insert order, so the earlier send claims first.
+  const stamp = new Date(now).toISOString();
+  await port.query(
+    "insert into app_queue_messages (id, operation, input, content_hash, ordering_key, max_retries, attempts, fence, available_at, created_at) values " +
+    "($1, 'first', '{}', 'h1', 'acct', 0, 0, 0, $2, $2), ($3, 'second', '{}', 'h2', 'acct', 0, 0, 0, $2, $2)",
+    ["ffffffff-ffff-4fff-8fff-ffffffffffff", stamp, "00000000-0000-4000-8000-000000000001"]);
+  const first = await claim(port, now);
+  assert.equal(first?.operation, "first");
+  assert.equal(await claim(port, now), undefined);
+  assert.equal(await finish(port, first, null, now), "completed");
+  const second = await claim(port, now);
+  assert.equal(second?.operation, "second");
+});
+
+test("a retried failed message claims behind still-active same-key messages", {skip: !url, timeout: 120000}, async t => {
+  const port = await queue(t);
+  const now = Date.UTC(2026, 11, 9);
+  const failed = await enqueue(port, {operation: "failed", input: {}, retries: 0, orderingKey: "acct"}, now);
+  assert.equal(await finish(port, await claim(port, now), "operation_failed", now), "failed");
+  const active = await enqueue(port, {operation: "active", input: {}, retries: 0, orderingKey: "acct"}, now + 1000);
+  assert.equal(await retryFailed(port, {ids: [failed.id]}, now + 2000), 1);
+  const head = await claim(port, now + 2000);
+  assert.equal(head?.id, active.id);
+  assert.equal(await finish(port, head, null, now + 2000), "completed");
+  const tail = await claim(port, now + 2000);
+  assert.equal(tail?.id, failed.id);
 });
