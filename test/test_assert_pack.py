@@ -197,13 +197,21 @@ class PackAssertionTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("PUBLISH_WORKFLOW_PATH"), "Workflow patch is delivered separately.")
     def test_trusted_inline_assertion_matches_script(self):
         workflow = Path(os.environ["PUBLISH_WORKFLOW_PATH"]).read_text()
-        start = '          tarball=$(python3 -I -B - "$RUNNER_TEMP/pack" <<\'PACK\'\n'
+        start = '          tarball=$(python3 -I -B - "$CHIK_RELEASE_TMP/pack" <<\'PACK\'\n'
         self.assertEqual(workflow.count(start), 1)
         inline = workflow.split(start, 1)[1].split("          PACK\n", 1)[0]
         lines = inline.splitlines(keepends=True)
         self.assertTrue(all(line == "\n" or line.startswith("          ") for line in lines))
         self.assertEqual("".join(line[10:] if line.startswith("          ") else line for line in lines),
                          SCRIPT.read_text())
+
+
+class ReleaseRunnerTest(unittest.TestCase):
+    def test_release_uses_the_light_runner_pool(self):
+        path = os.environ.get("PUBLISH_WORKFLOW_PATH", ".github/workflows/release-tag.yml")
+        job = Path(path).read_text().split("\n  tag:\n", 1)[1]
+        runner = [line.strip() for line in job.splitlines() if line.startswith("    runs-on:")]
+        self.assertEqual(runner, ["runs-on: [self-hosted, linux, x64, light]"])
 
 
 @unittest.skipUnless(os.environ.get("PUBLISH_WORKFLOW_PATH"), "Workflow patch is delivered separately.")
@@ -224,10 +232,12 @@ class ReleaseSourceTest(unittest.TestCase):
         }
         workflow = Path(os.environ["PUBLISH_WORKFLOW_PATH"]).read_text()
         steps = workflow.split("\n  tag:\n", 1)[1].split("    steps:\n", 1)[1]
-        self.assertTrue(steps.startswith("      - name: Verify release source before running code\n"))
-        first = steps.split("\n      - ", 1)[0]
-        self.assertIn(' /usr/bin/python3 -I -B - <<\'TRUST\'\n', first)
-        self.assertIn('/usr/bin/env -i GH_TOKEN="$GH_TOKEN"', first)
+        setup, source = steps.split("      - name: Verify release source before running code\n", 1)
+        self.assertNotIn("actions/checkout", setup)
+        self.assertIn('python-version: "3.15.0"', setup)
+        first = source.split("\n      - ", 1)[0]
+        self.assertIn(' "$(command -v python3)" -I -B - <<\'TRUST\'\n', first)
+        self.assertIn('/usr/bin/env -i LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" GH_TOKEN="$GH_TOKEN"', first)
         inline = first.split("<<'TRUST'\n", 1)[1].split("          TRUST", 1)[0]
         self.assertTrue(all(not line or line.startswith("          ") for line in inline.splitlines()))
         source = "\n".join(line[10:] for line in inline.splitlines()) + "\n"
