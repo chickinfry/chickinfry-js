@@ -272,9 +272,26 @@ export interface FindManyOptions<Row extends object> {
   readonly limit?: number | undefined;
   readonly offset?: number | undefined;
   readonly lock?: "share" | undefined;
+  readonly select?: Select<Row> | undefined;
 }
 
-export type FindByIdOptions = Pick<FindManyOptions<object>, "lock">;
+/**
+ * Declared fields a read returns when selected. Each entry is a boolean; the
+ * fields marked true are the only ones read and decoded.
+ */
+export type Select<Row extends object> = { readonly [Key in StringKey<Row>]?: boolean | undefined };
+
+export type FindByIdOptions<Row extends object = object> = Pick<FindManyOptions<Row>, "lock" | "select">;
+
+type SelectionKeys<Selection> = Selection extends object ? keyof Selection : never;
+type ExactSelection<Row extends object, Selection> = Selection & {
+  readonly [Key in Exclude<SelectionKeys<Selection>, StringKey<Row>>]: never;
+};
+
+type SelectedKeys<Row extends object, Selection extends object> = {
+  [Key in StringKey<Row>]: [Selection] extends [Record<Key, true>] ? Key : never;
+}[StringKey<Row>];
+type SelectedRow<Row extends object, Selection extends object> = Pick<Row, SelectedKeys<Row, Selection>>;
 
 type NumericIncrementFields<Update extends object> = {
   [Key in StringKey<Update> as NonNullable<Update[Key]> extends number ? Key : never]: number;
@@ -297,9 +314,17 @@ export class Repository<
     this.relation = quoteIdentifier(table.schema ?? "public", "schema") + "." + quoteIdentifier(table.name, "table");
   }
 
-  async findMany(options: FindManyOptions<Row> = {}): Promise<Row[]> {
+  async findMany<Selection extends Select<Row>>(options: FindManyOptions<Row> & { readonly select: ExactSelection<Row, Selection> }): Promise<SelectedRow<Row, Selection>[]>;
+  async findMany(options?: FindManyOptions<Row> & { readonly select?: undefined }): Promise<Row[]>;
+  async findMany<Selection extends Select<Row>>(options?: FindManyOptions<Row> & { readonly select?: ExactSelection<Row, Selection> | undefined }): Promise<Partial<Row>[]>;
+  async findMany(options: FindManyOptions<Row> = {}): Promise<object[]> {
+    return this.readRows(options);
+  }
+
+  private async readRows(options: FindManyOptions<Row>): Promise<object[]> {
+    const keys = this.selectColumns(options.select);
     const parameters: unknown[] = [];
-    let sql = `select ${this.selectList()} from ${this.relation}`;
+    let sql = `select ${this.selectList(undefined, keys)} from ${this.relation}`;
     const where = typeof options.where === "function" ? options.where(this.table.columns) : options.where;
     if (options.where !== undefined) sql += ` where ${compileFilter(where as Filter, this.table, parameters)}`;
     const orderBy = this.compileOrderBy(options.orderBy);
@@ -323,11 +348,14 @@ export class Repository<
       }
       sql += " for share";
     }
-    return this.mapRows(await this.database.query(sql, parameters));
+    return this.decodeRows(await this.database.query(sql, parameters), keys);
   }
 
-  async findById(key: PrimaryKey, options: FindByIdOptions = {}): Promise<Row | null> {
-    return (await this.findMany({ where: this.primaryKeyFilter(key), limit: 1, lock: options.lock }))[0] ?? null;
+  async findById<Selection extends Select<Row>>(key: PrimaryKey, options: FindByIdOptions<Row> & { readonly select: ExactSelection<Row, Selection> }): Promise<SelectedRow<Row, Selection> | null>;
+  async findById(key: PrimaryKey, options?: FindByIdOptions<Row> & { readonly select?: undefined }): Promise<Row | null>;
+  async findById<Selection extends Select<Row>>(key: PrimaryKey, options?: FindByIdOptions<Row> & { readonly select?: ExactSelection<Row, Selection> | undefined }): Promise<Partial<Row> | null>;
+  async findById(key: PrimaryKey, options: FindByIdOptions<Row> = {}): Promise<object | null> {
+    return (await this.readRows({ where: this.primaryKeyFilter(key), limit: 1, lock: options.lock, select: options.select }))[0] ?? null;
   }
 
   async count(where?: FindManyOptions<Row>["where"]): Promise<number> {
@@ -582,8 +610,22 @@ export class Repository<
     return filters.length === 1 ? filters[0]! : and(...filters);
   }
 
-  private selectList(alias?: string): string {
-    return this.table.columnOrder
+  private selectColumns(selection: Select<Row> | undefined): readonly StringKey<Row>[] {
+    if (selection === undefined) return this.table.columnOrder;
+    const record = inputRecord(selection, "select");
+    const selected = new Set<StringKey<Row>>();
+    for (const key of Object.keys(record) as StringKey<Row>[]) {
+      if (!Object.hasOwn(this.table.columns, key)) throw new Error(`Unknown select column: ${String(key)}`);
+      const value = record[key];
+      if (value === true) selected.add(key);
+      else if (value !== false && value !== undefined) throw new Error(`Select values must be booleans: ${String(key)}`);
+    }
+    if (selected.size === 0) throw new Error("Select requires at least one declared column.");
+    return this.table.columnOrder.filter((key) => selected.has(key));
+  }
+
+  private selectList(alias?: string, keys: readonly StringKey<Row>[] = this.table.columnOrder): string {
+    return keys
       .map((key) => columnReference(this.table.columns[key].databaseName, alias))
       .join(", ");
   }
@@ -652,17 +694,21 @@ export class Repository<
   }
 
   private mapRows(rows: readonly Record<string, unknown>[]): Row[] {
+    return this.decodeRows(rows, this.table.columnOrder) as Row[];
+  }
+
+  private decodeRows(rows: readonly Record<string, unknown>[], keys: readonly StringKey<Row>[]): object[] {
     return rows.map((databaseRow) => {
       if (typeof databaseRow !== "object" || databaseRow === null || Array.isArray(databaseRow)) {
         throw new TypeError(`${this.table.name} database row must be an object.`);
       }
-      const row: Partial<Row> = {};
-      for (const key of this.table.columnOrder) {
+      const row: Record<string, unknown> = {};
+      for (const key of keys) {
         const databaseName = this.table.columns[key].databaseName;
         if (!Object.hasOwn(databaseRow, databaseName)) throw new Error(`Database result column is missing: ${databaseName}`);
-        row[key] = this.table.columns[key].decodeDatabaseValue(databaseRow[databaseName]) as Row[typeof key];
+        row[key] = this.table.columns[key].decodeDatabaseValue(databaseRow[databaseName]);
       }
-      return row as Row;
+      return row;
     });
   }
 

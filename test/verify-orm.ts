@@ -1,6 +1,6 @@
 import {strict as assert} from "node:assert";
 import {MissingMutationTargetError, Repository, decodeBigIntValue, decodeValue, defineTable, encodeBigIntValue, encodeValue, or} from "../src/orm.js";
-import type {DatabasePort, Filter} from "../src/orm.js";
+import type {DatabasePort, Filter, FindByIdOptions, FindManyOptions} from "../src/orm.js";
 import {insertIfAbsent} from "../src/auth/host.js";
 import {findFirstPartitionHead, findFirstValues} from "../src/orm-internal.js";
 
@@ -65,6 +65,25 @@ for(const filter of [{kind:"comparison",column:table.columns.note,operator:"=",v
  await assert.rejects(repo.findMany({where:filter as Filter}),/null|NULL/);
 }
 assert.equal(calls,before,"null comparisons must never reach the database");
+rows = [{id: "one", quantity: 2, note: null}];
+const selected = await repo.findMany({select: {id: true, quantity: true}});
+assert.deepEqual(selected, [{id: "one", quantity: 2}]);
+assert.match(sql, /^select "id", "quantity" from "public"\."items"$/);
+rows = [{id: "one"}];
+assert.deepEqual(await repo.findById({id: "one"}, {select: {id: true}}), {id: "one"});
+assert.match(sql, /select "id" from "public"\."items" where "id" = \$1 limit \$2$/);
+const beforeSelect = calls;
+await assert.rejects(repo.findMany({select: {unknown: true} as never}), /Unknown select column: unknown/);
+await assert.rejects(repo.findMany({select: {id: false}}), /Select requires at least one declared column/);
+await assert.rejects(repo.findMany({select: {id: "yes"} as never}), /Select values must be booleans: id/);
+for (const select of [null, ["id"], true, "id", 1]) {
+  await assert.rejects(repo.findMany({select: select as never}), /select input must be an object/);
+  await assert.rejects(repo.findById({id: "one"}, {select: select as never}), /select input must be an object/);
+}
+assert.equal(calls, beforeSelect, "invalid selections must never reach the database");
+rows = [{}];
+await assert.rejects(repo.findMany({select: {id: true}}), /Database result column is missing: id/);
+
 rows = [{count: "2"}];
 assert.equal(await privateRepo.count(columns => columns.quantity.gte(2)), 2);
 assert.match(sql, /^select count\(\*\)::text as count from "chik_delivery"\."items" where "quantity" >= \$1$/);
@@ -90,6 +109,10 @@ assert.equal(await transactionRepo.findById({id: "missing"}, {lock: "share"}), n
 assert.match(sql, /limit \$2 for share$/);
 assert.deepEqual(await transactionRepo.findMany({lock: "share"}), []);
 assert.match(sql, /from "public"\."items" for share$/);
+rows = [{id: "one"}];
+assert.deepEqual(await transactionRepo.findById({id: "one"}, {select: {id: true}, lock: "share"}), {id: "one"});
+assert.match(sql, /^select "id".* for share$/);
+
 failure=Object.assign(new Error("database unavailable"),{code:"database_failed"});
 await assert.rejects(repo.update({id:"one"},{quantity:1}),error=>error === failure);
 await assert.rejects(repo.increment({id:"one"},{quantity:1}),error=>error === failure);
@@ -157,3 +180,32 @@ for (const bad of ["1.5", "01", "9007199254740992", "", " 1", "+1", "1e3", null,
 }
 assert.throws(() => decodeValue("bigint", false, null), /non-null/);
 await assert.rejects(findFirstValues(strictRepo, {bad: {column: "missing" as never, orderBy: c => c.id.asc()}}), /Unknown first-value column/);
+
+function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindByIdOptions<Row>, alternate: boolean) {
+  const key = {id: "one"};
+  const invalid = {id: true, unknown: true} as const;
+  // @ts-expect-error Select keys must be declared columns.
+  void repo.findMany({select: {id: true, unknown: true}});
+  // @ts-expect-error Select keys must be declared columns.
+  void repo.findById(key, {select: {id: true, unknown: true}});
+  // @ts-expect-error Extra keys are also rejected on selection variables.
+  void repo.findMany({select: invalid});
+  // @ts-expect-error Extra keys are also rejected on optional selections.
+  void repo.findById(key, {select: manyOptions.select && invalid});
+
+  const union = alternate ? {id: true, quantity: true} as const : {id: true, note: true} as const;
+  // @ts-expect-error Only columns selected in every branch are guaranteed.
+  void (repo.findMany({select: union}) satisfies Promise<Pick<Row, "id" | "quantity">[]>);
+  void (repo.findMany({select: {id: true}}) satisfies Promise<Pick<Row, "id">[]>);
+  void (repo.findById(key, {select: {id: true}}) satisfies Promise<Pick<Row, "id"> | null>);
+  void (repo.findMany({select: undefined}) satisfies Promise<Row[]>);
+  void (repo.findById(key, {lock: "share"}) satisfies Promise<Row | null>);
+  const partialRows = repo.findMany(manyOptions);
+  const partialRow = repo.findById(key, byIdOptions);
+  void (partialRows satisfies Promise<Partial<Row>[]>);
+  void (partialRow satisfies Promise<Partial<Row> | null>);
+  // @ts-expect-error Optional selection can omit fields.
+  void (partialRows satisfies Promise<Row[]>);
+  // @ts-expect-error Optional selection can omit fields.
+  void (partialRow satisfies Promise<Row | null>);
+}
