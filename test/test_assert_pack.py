@@ -395,5 +395,28 @@ class MirrorReleaseTagTest(unittest.TestCase):
                 self.assertIsNone(self.verify())
 
 
+CI_WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
+
+
+@unittest.skipUnless(CI_WORKFLOW.is_file(), "The CI workflow is not in this tree.")
+class CiRuntimePackWorkflowTest(unittest.TestCase):
+    def test_ci_records_runtime_digest_without_artifact_upload(self):
+        workflow = CI_WORKFLOW.read_text()
+        self.assertEqual(workflow.count("actions/upload-artifact@"), 0)
+        self.assertNotIn("Upload the runtime tarball artifact", workflow)
+        self.assertIn("      - name: Pack and assert the runtime tarball\n", workflow)
+        self.assertIn("      - name: Scan the exact runtime tarball\n", workflow)
+
+        marker = "      - name: Record the runtime tarball digest\n"
+        self.assertEqual(workflow.count(marker), 1)
+        step = workflow.split(marker, 1)[1].split("\n      - name: ", 1)[0]
+        self.assertIn('sha256sum "$TARBALL"', step)
+        self.assertIn('[[ "$digest" =~ ^[0-9a-f]{64}$ ]]', step)
+        self.assertIn('basename -- "$TARBALL"', step)
+        self.assertIn('tee -a "$GITHUB_STEP_SUMMARY"', step)
+        self.assertNotIn("runtime-upload", step)
+        self.assertNotIn("GITHUB_OUTPUT", step)
+
+
 if __name__ == "__main__":
     unittest.main()
