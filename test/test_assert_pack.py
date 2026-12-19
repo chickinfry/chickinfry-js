@@ -418,5 +418,26 @@ class CiRuntimePackWorkflowTest(unittest.TestCase):
         self.assertNotIn("GITHUB_OUTPUT", step)
 
 
+DEPENDENCY_AUDIT_WORKFLOW = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "dependency-audit.yml"
+
+
+@unittest.skipUnless(DEPENDENCY_AUDIT_WORKFLOW.is_file(), "The dependency audit workflow is not in this tree.")
+class DependencyAuditSbomWorkflowTest(unittest.TestCase):
+    def test_sbom_job_keeps_release_attach_without_artifact_upload(self):
+        workflow = DEPENDENCY_AUDIT_WORKFLOW.read_text(encoding="utf-8")
+        self.assertEqual(workflow.count("actions/upload-artifact@"), 0)
+        self.assertNotIn("workflow artifact", workflow)
+        self.assertNotIn("gh release create", workflow)
+        sbom_job = workflow.split("\n  sbom:\n", 1)[1]
+        self.assertIn("    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')\n", sbom_job)
+        self.assertIn("    permissions:\n      contents: write\n", sbom_job)
+        self.assertIn(
+            'if gh api "repos/$GITHUB_REPOSITORY/contents/.github/workflows/release.yml" >/dev/null 2>&1; then',
+            sbom_job,
+        )
+        self.assertIn('gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1', sbom_job)
+        self.assertIn('gh release upload "$GITHUB_REF_NAME" "sbom/$GITHUB_REF_NAME.spdx.json" --clobber', sbom_job)
+
+
 if __name__ == "__main__":
     unittest.main()
