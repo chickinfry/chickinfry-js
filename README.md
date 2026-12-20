@@ -36,7 +36,8 @@ origin; no other path is accepted. Authenticated operations use
 `HttpTransport` implements `Transport`. Its optional timeout is in milliseconds:
 `new HttpTransport(origin, token, {timeout: 30000})`, or `{token, persist, timeout}`
 in its existing options object. `BrowserHttpTransport(origin, {timeout: 30000})`
-uses browser cookies with no refresh or bearer token. Both default to 30 seconds;
+uses browser cookies with no refresh or bearer token. Both default to
+`defaultRequestTimeoutMillis` (30 seconds);
 use a positive integer no greater than 2147483647.
 
 `MemoryStore(credentials)` implements `SessionStore` for in-memory sessions and

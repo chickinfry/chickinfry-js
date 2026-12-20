@@ -345,7 +345,10 @@ async function withResponseStatus<T>(work: (received: (status: number) => void) 
   }
 }
 
-function timeoutMilliseconds(timeout = 30_000): number {
+/** The per-request timeout in milliseconds of a transport built without a `timeout` option. */
+export const defaultRequestTimeoutMillis = 30_000;
+
+function timeoutMilliseconds(timeout = defaultRequestTimeoutMillis): number {
   if (!Number.isSafeInteger(timeout) || timeout <= 0 || timeout > 2_147_483_647) throw new ClientError("invalid_argument");
   return timeout;
 }

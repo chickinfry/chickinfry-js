@@ -22,7 +22,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "1ce98ff7b0b29bc5dfbaa02d379b5d5dca3de1c283ee15cc09cfc33d367c4fe0"
+      "sha256": "46704501e35293c60bb8c19ec634ca88520904be8de89857ca932bc7f7459cd5"
     },
     {
       "path": "src/auth/abuse-limits.ts",
@@ -126,7 +126,7 @@
     },
     {
       "path": "src/http.ts",
-      "sha256": "1ef64b8add7a71ea7e3c257ea02943e0ea7bccea409dd047a4e1c019db3d6af6"
+      "sha256": "c9fa2bb97d582856530656a57c2a29eeb3704a2efb8944b30b7efb433b253e5f"
     },
     {
       "path": "src/index.ts",
