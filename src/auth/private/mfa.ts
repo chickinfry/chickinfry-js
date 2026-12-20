@@ -67,12 +67,12 @@ export async function verifyMfaFactor(
     limit: 1,
   });
   if (!factor) return null;
+  const verifier = await loadVerifier();
   const now = clock();
   const timestamp = new Date(now).toISOString();
   const recoveryCodes: {code: string}[] = [];
   if (totp) {
     if (!factor.secretCiphertext) throw new AuthError("mfa_unavailable", 503);
-    const verifier = await loadVerifier();
     const step = await verifier.verifyTotp(factor.id, factor.secretCiphertext, code, now);
     if (step === null || !Number.isSafeInteger(step) || step <= (factor.lastVerifiedStep ?? -1)) return null;
     await db.appAuthMfaFactors.update({id: factor.id}, {status: "verified", lastVerifiedStep: step});

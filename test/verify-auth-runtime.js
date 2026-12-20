@@ -177,7 +177,11 @@ test("MFA enrollment commits before becoming visible and accepts each proof once
     async verifyTotp(_id, _ciphertext, code, now) { return code === "123456" ? Math.floor(now / 30_000) : null; },
   };
   const now = Date.now();
-  const clients = ports.map(port => new Auth(port, [], () => now, {}, undefined, undefined, async () => verifier));
+  let verifierAvailable = true;
+  const clients = ports.map(port => new Auth(port, [], () => now, {}, undefined, undefined, async () => {
+    if (!verifierAvailable) throw new Error("Verifier temporarily unavailable");
+    return verifier;
+  }));
   const call = (index, operation, input = {}, access) => {
     const incoming = request();
     if (access) incoming.headers.set("authorization", "Bearer " + access);
@@ -207,7 +211,18 @@ test("MFA enrollment commits before becoming visible and accepts each proof once
   const confirmation = await race({method: "totp", code: "123456", factor_id: enroll.factor_id});
   assert.equal(confirmation.recovery_codes.length, 10);
   assert.deepEqual(await registeredMfaUsers(ports[0], [session.id]), [session.id]);
-  const recover = await race({method: "recovery_code", code: confirmation.recovery_codes[0].code});
+  const recovery = {method: "recovery_code", code: confirmation.recovery_codes[0].code};
+  const firstLevel = await db.appAuthSessions.findById({id: session.sessionId});
+  const recoveryIndex = firstLevel.aal === "aal1" ? 0 : 1;
+  const recoveryAccess = [first, second][recoveryIndex];
+  const recoverySession = await clients[recoveryIndex].session(recoveryAccess);
+  verifierAvailable = false;
+  await assert.rejects(call(recoveryIndex, "auth.mfa_verify", recovery, recoveryAccess), {
+    code: "mfa_unavailable", status: 503,
+  });
+  assert.equal((await db.appAuthSessions.findById({id: recoverySession.sessionId})).aal, "aal1");
+  verifierAvailable = true;
+  const recover = await race(recovery);
   assert.equal(recover.recovery_codes.length, 0);
   const levels = await db.appAuthSessions.findMany({where: row => row.userId.eq(session.id)});
   assert.ok(levels.some(row => row.aal === "aal2"));
