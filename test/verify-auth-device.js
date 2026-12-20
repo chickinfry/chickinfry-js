@@ -7,8 +7,9 @@ const url = process.env.CHIK_TEST_DATABASE_URL;
 const rejected = (work, code, status) => assert.rejects(work,
   error => error instanceof AuthError && error.code === code && error.status === status);
 const password = "correct horse battery staple";
-// Rate limits are durable rows, so every run uses its own caller identity.
-const callerId = () => "198.51." + Math.floor(Math.random() * 250) + "." + (1 + Math.floor(Math.random() * 250));
+// Rate limits are durable rows, so every call uses its own caller identity. A shared address
+// would arrive with part of its ten-attempt budget already spent.
+const callerId = () => "2001:db8:" + randomUUID().replaceAll("-", "").slice(0, 24).match(/.{4}/g).join(":");
 
 test("device approval issues one session only after browser approval", {skip: !url, timeout: 120000}, async t => {
   const {createPostgresPort} = await import("../internal/database/dist/postgres.js");

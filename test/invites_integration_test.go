@@ -205,7 +205,7 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 	oauthURL := *runtimeURL
 	oauthURL.Path = "/chik_oauth"
 	oauthConnection := oauthURL.String()
-	runScript := func(script string) {
+	runScript := func(script, connection string) {
 		t.Run(script, func(t *testing.T) {
 			command := exec.CommandContext(
 				t.Context(),
@@ -247,12 +247,25 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 			}
 		})
 	}
+	// The email suite spends about two minutes in the one-second response floor of accepted
+	// requests, so it runs beside the other suites on its own copy of the database, where its
+	// fake clock and cleanup passes cannot remove their rows.
+	run("docker", "exec", "-u", "postgres", container, "psql", "-U", "chik", "-d", "postgres",
+		"-v", "ON_ERROR_STOP=1", "-c", "CREATE DATABASE chik_email TEMPLATE chik")
+	emailURL := *runtimeURL
+	emailURL.Path = "/chik_email"
+	email := make(chan struct{})
+	go func() {
+		defer close(email)
+		runScript("verify-auth-email.js", emailURL.String())
+	}()
 	for _, script := range []string{
 		"verify-sessions.js", "verify-invites.js", "verify-postgres.js", "verify-signup-hook.js",
-		"verify-auth-email.js", "verify-auth-runtime.js", "verify-auth-device.js", "verify-queue-runtime.js",
+		"verify-auth-runtime.js", "verify-auth-device.js", "verify-queue-runtime.js",
 	} {
-		runScript(script)
+		runScript(script, connection)
 	}
+	<-email
 	// Add Google and GitHub sign-in to the project above, and start another project with only those and passwords.
 	run("docker", "exec", "-u", "postgres", container, "psql", "-U", "chik", "-d", "postgres",
 		"-v", "ON_ERROR_STOP=1", "-c", "CREATE DATABASE chik_oauth")
@@ -270,5 +283,5 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 			t.Fatalf("provider sign-in migration was not applied: %v", err)
 		}
 	}
-	runScript("verify-auth-oauth.js")
+	runScript("verify-auth-oauth.js", connection)
 }
