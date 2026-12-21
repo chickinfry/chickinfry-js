@@ -4,6 +4,7 @@ import { encodeTimestampValue } from "../orm.js";
 import { insertIfAbsent } from "../orm-internal.js";
 import { cleanupCandidates as candidates, emailPolicy, type CleanupCondition } from "./core/rules.js";
 import type { Store } from "./core/store.js";
+import { readSessionFacts, renewBrowserSession } from "./private/session-check.js";
 import { createOAuthStore, type OAuthStore } from "./private/oauth-store.js";
 
 export type { DatabasePort } from "./private/database.js";
@@ -118,6 +119,8 @@ export function createStore(port: DatabasePort): RuntimeStore {
     getIdentity: (provider, subject) => oauth.getIdentity(provider, subject),
     session: id => db.appAuthSessions.findById({id}),
     sessionByToken: async hash => (await db.appAuthSessions.findMany({where: c => c.tokenHash.eq(hash), limit: 1}))[0],
+    sessionFacts: key => readSessionFacts(port, key),
+    renewBrowserSession: (key, renewal) => renewBrowserSession(port, key, renewal),
     lockSession: (id, hash) => db.appAuthSessions.updateIf({id}, c => hash
       ? and(c.revokedAt.isNull(), c.tokenHash.eq(hash)) : c.revokedAt.isNull(), {revokedAt: null}),
     lockCleanupSession: row => db.appAuthSessions.updateIf({id: row.id}, c => c.expiresAt.eq(row.expiresAt), {expiresAt: row.expiresAt}),

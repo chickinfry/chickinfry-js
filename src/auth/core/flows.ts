@@ -4,7 +4,7 @@ import { sessionPolicy, sessionExpiry, sessionState, cookieMaxAge, accessLifetim
   emailPolicy, signupPolicy, emailSigninAllowed, mailRateKeys, actionTokenExpiry, devicePolicy, normalizeUserCode, deviceName, deviceVerificationUri, type SessionPolicy } from "./rules.js";
 import { AuthError } from "./errors.js";
 import type { Store, AppAuthUsersRow, AppAuthInvitesRow, AppAuthSessionsRow, AppAuthRefreshTokensRow, AppAuthRateLimitsRow, AppAuthSignupRequestsRow,
-  AppAuthDeviceRequestsRow } from "./store.js";
+  AppAuthDeviceRequestsRow, SessionFacts, SessionKey, SessionUser } from "./store.js";
 import type { Tokens, BrowserSession, IdentityProvider, AuthUser, AuthOptions, SessionTransport, InviteSummary, AuthActor, ActionTokenKind,
   SignupRateLimitOptions, AbuseLimitOptions, DeviceAuthorization, DeviceApproval, DeviceDetails, PendingAuthMail } from "./types.js";
 
@@ -22,6 +22,17 @@ function signupMail({id, email, codeHash, codeExpiresAt, expiresAt, updatedAt}: 
         Date.parse(current.expiresAt) > now && current.attempts < emailPolicy.codeMaximumAttempts;
     },
   }};
+}
+
+/** The access credential ends at its own expiry or with its family, whichever is first. */
+function accessExpiry(session: AppAuthSessionsRow, family: ReturnType<typeof sessionState>, now: number): string | undefined {
+  const expiresAt = Date.parse(session.expiresAt);
+  if (!Number.isFinite(expiresAt) || expiresAt <= now) return undefined;
+  return family.expiresAt < expiresAt ? new Date(family.expiresAt).toISOString() : session.expiresAt;
+}
+
+function authenticatedSession(session: AppAuthSessionsRow, user: SessionUser, expiresAt: string) {
+  return {id: user.id, email: user.email, sessionId: session.id, authenticatedAt: session.authenticatedAt, expiresAt, emailVerified: user.emailVerifiedAt !== null};
 }
 
 export class Flows {
@@ -467,6 +478,49 @@ export class Flows {
     return {accessToken, refreshToken: nextRefresh, expiresAt, refreshExpiresAt, userId: user.id, sessionId: session.id, emailVerified: user.emailVerifiedAt !== null};
   }
 
+  /**
+   * Checks a session in one statement without a transaction. Null refuses it. Undefined means the answer
+   * needs a write or an exact reason, which commitSession decides under the session lock.
+   */
+  async checkSession(accessToken: string, transport: SessionTransport) {
+    const key = {tokenHash: hashToken(accessToken)};
+    if (transport === "browser") return this.checkBrowserSession(key);
+    const facts = await this.db.sessionFacts(key);
+    if (facts && facts.session.transport !== transport) throw new AuthError("invalid_token", 401);
+    return this.checkNativeSession(facts);
+  }
+
+  /** The one-statement form of commitRevalidateSession, with the same results as checkSession. */
+  async checkRevalidateSession(sessionId: string, userId: string, transport: SessionTransport) {
+    const key = {id: sessionId, userId};
+    if (transport === "browser") return this.checkBrowserSession(key);
+    const facts = await this.db.sessionFacts(key);
+    return facts?.session.userId === userId && facts.session.transport === transport ? this.checkNativeSession(facts) : null;
+  }
+
+  private checkNativeSession(facts: SessionFacts | undefined) {
+    if (!facts || facts.session.revokedAt !== null) return null;
+    const {session, refresh, user} = facts;
+    const now = this.now();
+    const state = sessionState(session, refresh, this.policy, now);
+    if (state.expired) return undefined;
+    if (!this.sessionUserAllowed(session, user)) return null;
+    const expiresAt = accessExpiry(session, state, now);
+    return expiresAt === undefined ? null : authenticatedSession(session, user, expiresAt);
+  }
+
+  private async checkBrowserSession(key: SessionKey) {
+    const now = this.now();
+    const renewed = await this.db.renewBrowserSession(key, {
+      now: new Date(now).toISOString(),
+      idleCutoff: new Date(now - this.policy.idleTimeoutSeconds * 1000).toISOString(),
+      expiresAt: new Date(now + this.policy.idleTimeoutSeconds * 1000).toISOString(),
+      absoluteLifetimeSeconds: this.policy.absoluteLifetimeSeconds,
+      requireVerifiedEmail: this.options.email?.verification === "required",
+    });
+    return renewed && authenticatedSession(renewed.session, renewed.user, new Date(renewed.session.expiresAt).toISOString());
+  }
+
   async commitSession(tx: Store, accessToken: string, transport: SessionTransport) {
     const candidate = await tx.sessionByToken(hashToken(accessToken));
     if (candidate && candidate.transport !== transport) throw new AuthError(transport === "browser" ? "invalid_input" : "invalid_token", transport === "browser" ? 400 : 401);
@@ -604,16 +658,19 @@ export class Flows {
       return undefined;
     }
     const user = await tx.user(session.userId);
-    if (!user || user.disabledAt !== null || user.sessionVersion !== session.userSessionVersion ||
-        this.options.email?.verification === "required" && !emailSigninAllowed(user.emailVerifiedAt)) return undefined;
-    let expiresAt = session.expiresAt;
+    if (!this.sessionUserAllowed(session, user)) return undefined;
+    let expiresAt: string | undefined;
     if (state.renew) {
       expiresAt = new Date(sessionExpiry(this.policy, state.firstLoginAt, now)).toISOString();
       await tx.updateSession(session.id, {expiresAt,
         firstLoginAt: new Date(state.firstLoginAt).toISOString(), lastRenewedAt: new Date(now).toISOString()});
-    } else if (!Number.isFinite(Date.parse(expiresAt)) || Date.parse(expiresAt) <= now) return undefined;
-    else if (state.expiresAt < Date.parse(expiresAt)) expiresAt = new Date(state.expiresAt).toISOString();
-    return {id: user.id, email: user.email, sessionId: session.id, authenticatedAt: session.authenticatedAt, expiresAt, emailVerified: user.emailVerifiedAt !== null};
+    } else expiresAt = accessExpiry(session, state, now);
+    return expiresAt === undefined ? undefined : authenticatedSession(session, user, expiresAt);
+  }
+
+  private sessionUserAllowed<User extends SessionUser>(session: AppAuthSessionsRow, user: User | null | undefined): user is User {
+    return !!user && user.disabledAt === null && user.sessionVersion === session.userSessionVersion &&
+      (this.options.email?.verification !== "required" || emailSigninAllowed(user.emailVerifiedAt));
   }
 
   async issueForOAuth(tx: Store, user: AppAuthUsersRow, transport: SessionTransport, previousCredential = ""): Promise<Tokens | BrowserSession> { return this.issue(tx, user, transport, this.timestamp(), previousCredential); }

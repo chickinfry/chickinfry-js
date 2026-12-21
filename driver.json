@@ -42,7 +42,7 @@
     },
     {
       "path": "src/auth/core/flows.ts",
-      "sha256": "56bcb5ad4e57c30ae34eafec2d753d28fcd4bb63827b076e04bde2fc1e19d6ea"
+      "sha256": "7d170e6f02fa7caff1dc1ac26550c16a1c3153d9449782bc331e21e134aba4dc"
     },
     {
       "path": "src/auth/core/rules.ts",
@@ -50,7 +50,7 @@
     },
     {
       "path": "src/auth/core/store.ts",
-      "sha256": "30959c7da83b576471fa2d7ccc9ac782bfc7da0dee29a9008cae70ceef8c6546"
+      "sha256": "03f73fab219e027fb0408220d26423caecc8c4fd5c13f6ac9167d841bab16137"
     },
     {
       "path": "src/auth/core/types.ts",
@@ -101,12 +101,16 @@
       "sha256": "5593402fd025d7b7bd23310aef17a02e64b8abe6b3d6b97dc73d0e218eae229d"
     },
     {
+      "path": "src/auth/private/session-check.ts",
+      "sha256": "ff55e5c3a35ba537a82086d4e991ebfcc4f305514e9c0eb9f7fd438bf802ae8f"
+    },
+    {
       "path": "src/auth/router.ts",
       "sha256": "a27bbaf52daa8d05d5e8264a02f5e08ad855e95896f2ca9ea690d9034dbe8e5d"
     },
     {
       "path": "src/auth/runtime.ts",
-      "sha256": "22cd36f0273a68677db062bef87bd483befef4a3af608fc5f2c90df21b9d4fd6"
+      "sha256": "49fe63266b7a4d5a4c53780f1eed85d7af9c2afed13fb52e8817a078ef6d0680"
     },
     {
       "path": "src/auth/signup-rate-limit.ts",
@@ -114,7 +118,7 @@
     },
     {
       "path": "src/auth/store.ts",
-      "sha256": "d59beca3c51b538febe943cf08a2c6f3019115737039daee93e5c45a13d91e81"
+      "sha256": "15aabd433bcbb2550d470c8f8a775e4da575656086642be8a1bd7297990c9b94"
     },
     {
       "path": "src/auth/transaction.ts",

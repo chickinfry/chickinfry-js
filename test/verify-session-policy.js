@@ -152,6 +152,9 @@ test("pure session decisions produce the same output with identical inputs and n
   assert.deepEqual(input, {...session, firstLoginAt: session.createdAt, lastRenewedAt: latest.createdAt});
 });
 
+const prefixed = tables => Object.fromEntries(Object.entries(tables).flatMap(([alias, row]) =>
+  Object.entries(row).map(([column, value]) => [`${alias}_${column}`, value])));
+
 test("realtime revalidation follows request policy for expiry, renewal and lock waits", async () => {
   const id = "22222222-2222-4222-8222-222222222222", userId = "11111111-1111-4111-8111-111111111111";
   for (const transport of ["native", "browser"]) {
@@ -170,6 +173,9 @@ test("realtime revalidation follows request policy for expiry, renewal and lock 
         const writes = [];
         const port = {
           async query(sql, args) {
+            // The one-statement browser renewal finds nothing here, so the locked path decides every browser case.
+            if (sql.startsWith("update public.app_auth_sessions s ")) return [];
+            if (sql.startsWith("select s.")) return [prefixed({s: row, r: refresh, u: user})];
             if (sql.startsWith("update")) {
               if (!locked) {
                 locked = true;
@@ -184,7 +190,8 @@ test("realtime revalidation follows request policy for expiry, renewal and lock 
           absoluteLifetimeSeconds: scenario === "absolute" ? 3600 : 0}});
         if (scenario === "idle") clock += hour / 2;
         const request = realtime ? auth.revalidateSession(id, userId, transport) : auth.session("a".repeat(43), transport);
-        const expired = ["idle", "absolute", "stored", "lock-wait"].includes(scenario);
+        // A native check reads without the session lock, so it never waits for one.
+        const expired = ["idle", "absolute", "stored"].includes(scenario) || transport === "browser" && scenario === "lock-wait";
         if (expired || transport === "native" && scenario === "access") {
           await assert.rejects(request, {code: "invalid_token"});
           if (expired) assert.ok(writes.some(({sql, args}) => sql.includes('"revoked_at" = $1') && args[0] === at(clock)));

@@ -712,7 +712,9 @@ export class Auth {
 
   async session(accessToken: string, transport: SessionTransport = "native"): Promise<{ id: string; email: string; sessionId: string; authenticatedAt: string | null; expiresAt: string; emailVerified: boolean }> {
     validateToken(accessToken);
-    const result = await this.port.transaction(port => this.flows.commitSession(createStore(port), accessToken, transport));
+    const checked = await this.flows.checkSession(accessToken, transport);
+    const result = checked === undefined
+      ? await this.port.transaction(port => this.flows.commitSession(createStore(port), accessToken, transport)) : checked;
     if (!result) throw new AuthError("invalid_token", 401);
     return result;
   }
@@ -799,7 +801,9 @@ export class Auth {
 
   /** Revalidates an already authenticated connection; session IDs cannot establish a login. */
   async revalidateSession(sessionId: string, userId: string, transport: SessionTransport = "native"): Promise<{ id: string; email: string; sessionId: string; authenticatedAt: string | null; expiresAt: string; emailVerified: boolean }> {
-    const result = await this.port.transaction(port => this.flows.commitRevalidateSession(createStore(port), sessionId, userId, transport));
+    const checked = await this.flows.checkRevalidateSession(sessionId, userId, transport);
+    const result = checked === undefined
+      ? await this.port.transaction(port => this.flows.commitRevalidateSession(createStore(port), sessionId, userId, transport)) : checked;
     if (!result) throw new AuthError("invalid_token", 401);
     return result;
   }

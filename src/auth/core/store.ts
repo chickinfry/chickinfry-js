@@ -96,6 +96,29 @@ export interface AppAuthDeviceRequestsRow {
   readonly userId: string | null;
 }
 
+/** Selects a session by its credential, or by the owner an established connection already proved. */
+export type SessionKey = {readonly tokenHash: string} | {readonly id: string; readonly userId: string};
+
+export type SessionUser = Omit<AppAuthUsersRow, "createdAt" | "passwordHash">;
+
+/** Everything a session check decides on, read in one statement and therefore in one snapshot. */
+export interface SessionFacts {
+  readonly session: AppAuthSessionsRow;
+  /** The newest unused refresh token of the family. */
+  readonly refresh: Pick<AppAuthRefreshTokensRow, "createdAt" | "expiresAt"> | undefined;
+  readonly user: SessionUser | undefined;
+}
+
+export interface BrowserRenewal {
+  readonly now: string;
+  /** A family last renewed at or before this time is idle. */
+  readonly idleCutoff: string;
+  readonly expiresAt: string;
+  /** Zero disables the absolute lifetime. */
+  readonly absoluteLifetimeSeconds: number;
+  readonly requireVerifiedEmail: boolean;
+}
+
 export interface Store {
   signup(id: string): Promise<AppAuthSignupRequestsRow | null | undefined>;
   signupsByEmail(email: string): Promise<AppAuthSignupRequestsRow[]>;
@@ -127,6 +150,9 @@ export interface Store {
   deleteIdentities(userId: string): Promise<void>;
   session(id: string): Promise<AppAuthSessionsRow | null | undefined>;
   sessionByToken(hash: string): Promise<AppAuthSessionsRow | undefined>;
+  sessionFacts(key: SessionKey): Promise<SessionFacts | undefined>;
+  /** Extends a browser session only while every condition of a usable session holds. */
+  renewBrowserSession(key: SessionKey, renewal: BrowserRenewal): Promise<{session: AppAuthSessionsRow; user: SessionUser} | undefined>;
   lockSession(id: string, hash?: string): Promise<AppAuthSessionsRow | undefined>;
   lockCleanupSession(row: AppAuthSessionsRow): Promise<AppAuthSessionsRow | undefined>;
   updateSession(id: string, values: Partial<Pick<AppAuthSessionsRow, "tokenHash" | "expiresAt" | "firstLoginAt" | "lastRenewedAt" | "revokedAt">>): Promise<AppAuthSessionsRow>;

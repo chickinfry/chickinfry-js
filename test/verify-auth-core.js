@@ -48,7 +48,7 @@ test("core imports stay inside the core and approved crypto primitives", async (
       assert.ok(target.startsWith(root + sep), `Forbidden core import: ${relative(root, file)} -> ${name}`);
     }
   }
-  const repositories = ["database", "database-mfa", "oauth-store"].map(name => resolve(`src/auth/private/${name}.ts`));
+  const repositories = ["database", "database-mfa", "oauth-store", "session-check"].map(name => resolve(`src/auth/private/${name}.ts`));
   const store = resolve("src/auth/store.ts");
   const mfaAdapter = resolve("src/auth/private/mfa.ts");
   for (const file of await sources(resolve("src/auth"))) {
