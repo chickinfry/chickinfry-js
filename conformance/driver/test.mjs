@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import {readFileSync} from "node:fs";
+import {createHash} from "node:crypto";
+import {existsSync, readFileSync} from "node:fs";
+import {dirname, normalize, join} from "node:path";
 import {test} from "node:test";
 import {Driver, RecoveryFailure, DecodeFailure} from "./main.mjs";
 import {fileURLToPath} from "node:url";
@@ -77,4 +79,36 @@ test("customer failure reports concrete error and cause identities", async () =>
   assert.equal(driver.snapshot().causePreserved, true);
   assert.equal(driver.snapshot().errorType, "RecoveryFailure");
   assert.equal(driver.snapshot().errorPhase, "subscribe");
+});
+
+test("driver manifest hashes match disk and cover transitive local imports", () => {
+  const root = fileURLToPath(new URL("../../", import.meta.url));
+  const manifest = JSON.parse(readFileSync(join(root, "driver.json"), "utf8"));
+  const listed = new Set(manifest.files.map(entry => entry.path));
+  assert.equal(listed.size, manifest.files.length, "driver.json must not list duplicate paths");
+  const sorted = manifest.files.map(entry => entry.path).sort();
+  assert.deepEqual(manifest.files.map(entry => entry.path), sorted, "driver.json files must be sorted by path");
+  for (const entry of manifest.files) {
+    const digest = createHash("sha256").update(readFileSync(join(root, entry.path))).digest("hex");
+    assert.equal(entry.sha256, digest, `stale sha256 in driver.json for ${entry.path}`);
+  }
+  const seen = new Set();
+  const stack = [...listed].filter(path => /^(?:src|conformance)\/.*\.(?:ts|mjs|js)$/.test(path));
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (seen.has(current)) continue;
+    seen.add(current);
+    const source = readFileSync(join(root, current), "utf8");
+    for (const match of source.matchAll(/(?:from|import\s*\()\s*["'](\.[^"']+)["']/g)) {
+      let target = normalize(join(dirname(current), match[1])).replaceAll("\\", "/");
+      if (target.endsWith(".js") && !existsSync(join(root, target))) {
+        const tsTarget = target.slice(0, -3) + ".ts";
+        if (existsSync(join(root, tsTarget))) target = tsTarget;
+      }
+      if (existsSync(join(root, target))) {
+        assert.ok(listed.has(target), `driver.json is missing ${target} imported by ${current}`);
+        stack.push(target);
+      }
+    }
+  }
 });

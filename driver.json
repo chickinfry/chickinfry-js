@@ -18,7 +18,7 @@
     },
     {
       "path": "package-lock.json",
-      "sha256": "9287f3b12cc1ab2f4251521bca7520834793598b0d769f3d3ce013da3adba6c3"
+      "sha256": "ba4181f6ac5f820959063ea9319bd76ff71d7ba67f440d0cefd090ad10e110b3"
     },
     {
       "path": "package.json",
@@ -42,7 +42,7 @@
     },
     {
       "path": "src/auth/core/flows.ts",
-      "sha256": "5dcc2af1e7d06c1cd8da5e2da2081fa32a66d77e245f32ab73f39af93c9e38e5"
+      "sha256": "56bcb5ad4e57c30ae34eafec2d753d28fcd4bb63827b076e04bde2fc1e19d6ea"
     },
     {
       "path": "src/auth/core/rules.ts",
@@ -50,11 +50,11 @@
     },
     {
       "path": "src/auth/core/store.ts",
-      "sha256": "ced72c6149a1e2444df166927fb67222a455074062123b30811d394a74a11651"
+      "sha256": "30959c7da83b576471fa2d7ccc9ac782bfc7da0dee29a9008cae70ceef8c6546"
     },
     {
       "path": "src/auth/core/types.ts",
-      "sha256": "76f781d84a7cf82e63949cc3f1f69b7ed11cac5666cef23e66f5938c0db59948"
+      "sha256": "1dc9a946de49d3cc2b764bb3d57e123dac7a1c64d093a34e91c08433d1ee15d1"
     },
     {
       "path": "src/auth/core/version.ts",
@@ -70,7 +70,11 @@
     },
     {
       "path": "src/auth/index.ts",
-      "sha256": "6e9bd902ba04dea070e4bed88cb72f07f342645b6b9530b0188aaf877b10a168"
+      "sha256": "767c95d6f18f8765b1d88b6654ea8bf0e1350cce9770c763899b890f6f02ced3"
+    },
+    {
+      "path": "src/auth/oauth.ts",
+      "sha256": "b7846bb31a9ba657d995d79d28053b97d097c0334d11793276e9bf8eedea6489"
     },
     {
       "path": "src/auth/policy.ts",
@@ -90,15 +94,19 @@
     },
     {
       "path": "src/auth/private/mfa.ts",
-      "sha256": "e9926cbb100fe2d454d8e7e0c69f176ecc1eb7b2c2ebd520e0b2152e32ad5db8"
+      "sha256": "9a1d8656cc171419e1871d7478594b6b11063d3e381104996dd95cc2f6621c9a"
+    },
+    {
+      "path": "src/auth/private/oauth-store.ts",
+      "sha256": "5593402fd025d7b7bd23310aef17a02e64b8abe6b3d6b97dc73d0e218eae229d"
     },
     {
       "path": "src/auth/router.ts",
-      "sha256": "42bc5162e95406ad24dfca9dcd9dfdf429d8b8b33ba0755dff80ceac6310c4e5"
+      "sha256": "a27bbaf52daa8d05d5e8264a02f5e08ad855e95896f2ca9ea690d9034dbe8e5d"
     },
     {
       "path": "src/auth/runtime.ts",
-      "sha256": "f21e141649a81acfa26290b39d1cc857e3ef49049aeb37d4c5acf403c8e7e4b8"
+      "sha256": "22cd36f0273a68677db062bef87bd483befef4a3af608fc5f2c90df21b9d4fd6"
     },
     {
       "path": "src/auth/signup-rate-limit.ts",
@@ -106,7 +114,7 @@
     },
     {
       "path": "src/auth/store.ts",
-      "sha256": "c94be2761f73d8f63f4a879e446b2d4eb4846bd2982e14728974a1670e584816"
+      "sha256": "d59beca3c51b538febe943cf08a2c6f3019115737039daee93e5c45a13d91e81"
     },
     {
       "path": "src/auth/transaction.ts",
@@ -122,7 +130,7 @@
     },
     {
       "path": "src/device.ts",
-      "sha256": "5c3cf78575f3d75010bea9a278dfc7927efaf545630b8099993cd162931fec5f"
+      "sha256": "e28056f90ee68c5b9bc6faac9b26a1857b578e0f75e87344d9a4025cef4487b7"
     },
     {
       "path": "src/http.ts",
@@ -130,7 +138,7 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "9c0eb8330f27a1d390e652e356156f36bfb29c16a5b065ecb33e50723d5e4f19"
+      "sha256": "c03c21b52a3b89f4b5a395378acb51233c59f997bc9c970ef011059b4eb52033"
     },
     {
       "path": "src/logging.ts",
@@ -138,11 +146,11 @@
     },
     {
       "path": "src/orm-internal.ts",
-      "sha256": "3a03036f1667bc433d3c5aecd41d7d171c8276a0ce394bbfecff4d46240d375f"
+      "sha256": "3b0e8ce0d2e0109879f2ca94a706e3131e556b2778819f3f22d53ee2c4053ffb"
     },
     {
       "path": "src/orm.ts",
-      "sha256": "cc4734d9cca2253114d128c82a05f9afbcee88f9f6095811e7daa4532854c1a9"
+      "sha256": "0229adb60218a14515029d3ea0173dc63efca31d7a82c918f69b390df609fbbc"
     },
     {
       "path": "src/realtime/client.ts",
