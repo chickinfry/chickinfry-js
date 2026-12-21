@@ -1,25 +1,39 @@
 import {strict as assert} from "node:assert";
 import {readFileSync} from "node:fs";
+import * as authRuntime from "@chickinfry/chickinfry/auth/runtime";
 import * as sdk from "../src/index.js";
 
-function publicSurface(entry: URL, files: Record<string, string> = {}): {exports: string[]; files: Record<string, string>} {
+const declarations = /^export (?:declare )?(?:class|interface|type|function|const) (\w+)/gm;
+const declaredNames = (text: string) => [...text.matchAll(declarations)].map(match => match[1]!);
+
+function publicSurface(entry: URL, files: Record<string, string> = {}, names?: Set<string>): {exports: string[]; files: Record<string, string>} {
   const name = entry.pathname.split("/").pop()!;
   if (!(name in files)) {
-    const text = readFileSync(entry, "utf8").replace(/\/\*[\s\S]*?\*\//g, "")
+    let text = readFileSync(entry, "utf8");
+    if (names) {
+      text = text.replace(/^(?:\/\*\*[^\n]*\*\/\n)?export declare function (\w+)[^\n]*;\n?/gm,
+        (declaration, symbol) => names.has(symbol) ? declaration : "");
+    }
+    text = text.replace(/\/\*[\s\S]*?\*\//g, "")
       .replace(/^ +(?:private |protected |#private;).*\n/gm, "").trim();
-    files[name] = text;
-    for (const match of text.matchAll(/^export \* from "(\.[^"]+)\.js";$/gm)) {
-      publicSurface(new URL(match[1] + ".d.ts", entry), files);
+    if (names) {
+      assert.deepEqual(declaredNames(text).sort(), [...names].sort(), "Named re-exports must match the declared public surface.");
+    }
+    files[name] = text.trim();
+    for (const [, selection, path] of text.matchAll(/^export (?:\*|\{ ([^}]+) \}) from "(\.[^"]+)\.js";$/gm)) {
+      const selected = selection && new Set(selection.split(",").map(name => name.trim().replace(/^type /, "")).filter(Boolean));
+      publicSurface(new URL(path + ".d.ts", entry), files, selected || undefined);
     }
   }
-  return {exports: Object.values(files).flatMap(text =>
-    [...text.matchAll(/^export (?:declare )?(?:class|interface|type|function|const) (\w+)/gm)].map(match => match[1])).sort(), files};
+  return {exports: Object.values(files).flatMap(declaredNames).sort(), files};
 }
 const surface = publicSurface(new URL("../dist/index.d.ts", import.meta.url));
 const expected = JSON.parse(readFileSync(new URL("./public-surface.json", import.meta.url), "utf8"));
 assert.deepEqual(surface.exports, expected.exports, "The compiled public exports must match the published surface.");
 assert.deepEqual(surface.files, expected.files, "The compiled public declarations, including class members, must match the published surface.");
 
+assert.deepEqual(Object.keys(authRuntime).sort(), expected.authRuntimeExports, "The public auth runtime exports must match the published surface.");
+assert.equal(Object.hasOwn(sdk, "updateManyIf"), false);
 assert.deepEqual(Object.keys(sdk).filter(name => /realtime/i.test(name)), [], "The public root must not export realtime.");
 for (const [name, value] of Object.entries(sdk)) {
   if (typeof value === "function" && value.prototype) {

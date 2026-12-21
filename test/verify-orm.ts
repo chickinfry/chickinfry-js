@@ -2,6 +2,7 @@ import {strict as assert} from "node:assert";
 import {MissingMutationTargetError, Repository, decodeBigIntValue, decodeValue, defineTable, encodeBigIntValue, encodeValue, or} from "../src/orm.js";
 import type {DatabasePort, Filter, FindByIdOptions, FindManyOptions} from "../src/orm.js";
 import {insertIfAbsent} from "../src/auth/host.js";
+import {updateManyIf} from "../src/orm.js";
 import {findFirstPartitionHead, findFirstValues} from "../src/orm-internal.js";
 
 interface Row {id:string; quantity:number; note:string|null}
@@ -92,6 +93,16 @@ rows = [{count: "0"}];
 assert.equal(await repo.count(), 0);
 rows = [{count: "9007199254740992"}];
 await assert.rejects(repo.count(), /Invalid row count/);
+
+rows = [{count: "2"}];
+const beforeUpdateBatch = calls;
+assert.equal(await updateManyIf(repo, columns => columns.id.isIn(["one", "two"]), {note: null}), 2);
+assert.equal(calls, beforeUpdateBatch + 1);
+assert.equal(sql, 'with updated as (update "public"."items" set "note" = $1 where "id" in ($2, $3) returning 1) select count(*)::text as count from updated');
+assert.deepEqual(parameters, [null, "one", "two"]);
+rows = [{count: "0"}];
+assert.equal(await updateManyIf(repo, columns => columns.id.isIn([]), {note: null}), 0);
+await assert.rejects(updateManyIf(repo, columns => columns.id.eq("one"), {id: "wrong"}), /Unknown update column/);
 
 const beforeBulk = calls;
 await repo.insertMany([]);

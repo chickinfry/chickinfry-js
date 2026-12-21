@@ -849,6 +849,35 @@ function assertKnownInputColumns(
   }
 }
 
+/** Updates matching rows with one patch and returns the affected row count to the server runtime. */
+export async function updateManyIf<Row extends object, Insert extends object, Update extends object, Key extends object>(
+  repository: Repository<Row, Insert, Update, Key>,
+  condition: Filter | ((columns: TableDefinition<NoInfer<Row>>["columns"]) => Filter),
+  patch: NoInfer<Update>,
+): Promise<number> {
+  const {table} = repository;
+  const record = inputRecord(patch, "update");
+  assertKnownInputColumns(record, table.updateColumns, "update");
+  const keys = table.updateColumns.filter(column => Object.hasOwn(record, column) && record[column] !== undefined);
+  if (keys.length === 0) throw new Error("No columns to update.");
+  const parameters: unknown[] = [];
+  const assignments = keys.map(column => {
+    const tableColumn = table.columns[column];
+    parameters.push(tableColumn.encodeDatabaseValue(record[column]));
+    return `${quoteIdentifier(tableColumn.databaseName, "column")} = $${parameters.length}`;
+  });
+  const filter = typeof condition === "function" ? condition(table.columns) : condition;
+  const where = compileFilter(filter, table, parameters);
+  const update = `update ${repository["relation"]} set ${assignments.join(", ")} where ${where}`;
+  const [row] = await repository["database"].query(
+    `with updated as (${update} returning 1) select count(*)::text as count from updated`,
+    parameters,
+  );
+  const count = typeof row?.count === "string" && /^\d+$/.test(row.count) ? Number(row.count) : NaN;
+  if (!Number.isSafeInteger(count)) throw new Error("Invalid row count.");
+  return count;
+}
+
 export function encodeIntegerValue(value: number | null): unknown {
   if (value === null) return null;
   if (!Number.isInteger(value) || value < -2147483648 || value > 2147483647) throw new Error("Integer values must be signed 32-bit integers.");
