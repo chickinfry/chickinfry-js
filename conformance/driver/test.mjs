@@ -90,7 +90,7 @@ test("driver manifest hashes match disk and cover transitive local imports", () 
   assert.deepEqual(manifest.files.map(entry => entry.path), sorted, "driver.json files must be sorted by path");
   for (const entry of manifest.files) {
     const digest = createHash("sha256").update(readFileSync(join(root, entry.path))).digest("hex");
-    assert.equal(entry.sha256, digest, `stale sha256 in driver.json for ${entry.path}`);
+    assert.equal(entry.sha256, digest, `stale sha256 in driver.json for ${entry.path}; run: shasum -a 256 <path> and update that entry in driver.json`);
   }
   const seen = new Set();
   const stack = [...listed].filter(path => /^(?:src|conformance)\/.*\.(?:ts|mjs|js)$/.test(path));
