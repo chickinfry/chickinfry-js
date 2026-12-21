@@ -22,7 +22,7 @@
     },
     {
       "path": "package.json",
-      "sha256": "46704501e35293c60bb8c19ec634ca88520904be8de89857ca932bc7f7459cd5"
+      "sha256": "b307c46743cbbe6e8d5ebaa4b259287eb6a6d1cfed605975b42e3ca9d9d999e8"
     },
     {
       "path": "src/auth/abuse-limits.ts",
