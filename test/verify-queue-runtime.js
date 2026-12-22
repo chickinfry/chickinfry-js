@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { claim, deleteFailed, enqueue, errorCodeOfResponse, errorCodeOfThrown, finish, listFailed, pendingUntil, pruneFailed, releaseClaim, retryFailed } from "@chickinfry/chickinfry/queue/runtime";
 
@@ -103,6 +104,60 @@ test("pendingUntil evaluates every wake source in a single query and decodes nul
 const url = process.env.CHIK_TEST_DATABASE_URL;
 const minute = 60_000;
 const day = 24 * 60 * minute;
+
+test("failed-message retention uses the same boundary for listing, both retry targets, and pruning", async t => {
+  for (const all of [false, true]) {
+    await t.test(all ? "all" : "ids", async t => {
+      const sql = new DatabaseSync(":memory:");
+      t.after(() => sql.close());
+      sql.exec("create table app_queue_messages (send_seq integer primary key, id text unique, operation text, input text, content_hash text," +
+        " idempotency_key text, ordering_key text, max_retries integer, attempts integer, fence integer, available_at text," +
+        " leased_until text, failed_at text, last_error_code text, created_at text)");
+      const port = {
+        async query(statement, params) {
+          const query = sql.prepare(statement.replaceAll('"public".', "").replace(/\$(\d+)/g, "?$1"));
+          return query.all(Object.fromEntries(params.map((value, index) => [String(index + 1), value])));
+        },
+        async transaction(work) {
+          sql.exec("begin");
+          try {
+            const result = await work(port);
+            sql.exec("commit");
+            return result;
+          } catch (error) {
+            sql.exec("rollback");
+            throw error;
+          }
+        },
+      };
+      const now = Date.UTC(2026, 11, 9);
+      const cutoff = now - 7 * day;
+      const ids = [];
+      for (const offset of [-1, 0, 1, ...Array(65).fill(-2)]) {
+        const {id} = await enqueue(port, {...message, retries: 0}, cutoff + offset);
+        await port.query("update app_queue_messages set failed_at = $1, attempts = 1, last_error_code = 'failed' where id = $2",
+          [new Date(cutoff + offset).toISOString(), id]);
+        ids.push(id);
+      }
+      assert.deepEqual((await listFailed(port, {limit: 10}, now)).map(({id}) => id), [ids[2]]);
+      assert.equal(await retryFailed(port, all ? {all: true} : {ids: ids.slice(0, 3)}, now), 1);
+      assert.deepEqual((await port.query("select id from app_queue_messages where failed_at is null", [])).map(({id}) => id), [ids[2]]);
+      // One call removes one page; the queue stays due until the rest is gone.
+      let statements = 0, transactions = 0;
+      const counted = {
+        query: (...args) => { statements++; return port.query(...args); },
+        transaction: work => { transactions++; return port.transaction(() => work(counted)); },
+      };
+      assert.equal(await pruneFailed(counted, now), 64);
+      assert.equal(transactions, 1);
+      assert.equal(statements, 1 + 2 * 64);
+      assert.equal(await pendingUntil(port, now), now);
+      assert.equal(await pruneFailed(port, now), 3);
+      assert.equal(await pruneFailed(port, now), 0);
+      assert.deepEqual((await port.query("select id from app_queue_messages", [])).map(({id}) => id), [ids[2]]);
+    });
+  }
+});
 
 // The same columns, types and indexes as the queue schema the compiler owns, send_seq included.
 async function queue(t) {
@@ -216,7 +271,7 @@ test("messages of one ordering key wait for the earlier one until it has failed"
   assert.equal(c.id, second.id);
   assert.equal(await finish(port, c, null, now), "completed");
   // The earlier message is kept with its failure.
-  assert.deepEqual((await listFailed(port, {limit: 10})).map(({id}) => id), [first.id]);
+  assert.deepEqual((await listFailed(port, {limit: 10}, now)).map(({id}) => id), [first.id]);
 });
 
 test("a run whose lease has ended counts as failed and cannot settle over a later run", {skip: !url, timeout: 120000}, async t => {
@@ -306,7 +361,7 @@ test("failed messages are removed seven days after they failed", {skip: !url, ti
   }
   assert.equal(await pruneFailed(port, now - 3 * day), 0);
   assert.equal(await pruneFailed(port, now), 2);
-  assert.deepEqual((await listFailed(port, {limit: 10})).map(({id}) => id), [kept[1]]);
+  assert.deepEqual((await listFailed(port, {limit: 10}, now)).map(({id}) => id), [kept[1]]);
   assert.equal(await pendingUntil(port, now), now + day);
   assert.equal(await pruneFailed(port, now + day - 1), 0);
   assert.equal(await pruneFailed(port, now + day), 1);
@@ -324,10 +379,10 @@ test("failed messages can be listed, run again behind their key, and deleted", {
     now += 1000;
   }
   // d completed, so only a, b and c are failed, newest first.
-  const page = await listFailed(port, {limit: 2});
+  const page = await listFailed(port, {limit: 2}, now);
   assert.deepEqual(page.map(({id, operation, attempts, errorCode, orderingKey}) => [id, operation, attempts, errorCode, orderingKey]),
     [[sent[2], "c", 1, "operation_failed", "k2"], [sent[1], "b", 1, "operation_failed", "k"]]);
-  assert.deepEqual((await listFailed(port, {limit: 2, before: {failedAt: page[1].failedAt, id: page[1].id}})).map(({id}) => id), [sent[0]]);
+  assert.deepEqual((await listFailed(port, {limit: 2, before: {failedAt: page[1].failedAt, id: page[1].id}}, now)).map(({id}) => id), [sent[0]]);
   // An empty list of IDs changes nothing, and a message that is not failed is not changed.
   assert.equal(await retryFailed(port, {ids: []}, now), 0);
   assert.equal(await deleteFailed(port, {ids: []}), 0);

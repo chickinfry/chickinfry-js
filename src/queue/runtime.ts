@@ -227,12 +227,19 @@ async function removeFailed(tx: Database, id: string, failedAt: string | null): 
   return true;
 }
 
-/** Removes the failed messages that were kept for longer than the retention time, oldest first. Returns how many. */
+function failedCutoff(now: number): string {
+  return new Date(now - retentionMs).toISOString();
+}
+
+/**
+ * Removes the messages at or past the retention boundary, oldest first, and returns how many. One call removes at
+ * most one page in one transaction, so a large backlog cannot hold its caller. {@link pendingUntil} stays due while
+ * expired messages remain.
+ */
 export async function pruneFailed(port: DatabasePort, now = Date.now()): Promise<number> {
-  const before = new Date(now - retentionMs).toISOString();
+  const before = failedCutoff(now);
   return createDatabase(port).transaction(async tx => {
-    const messages = tx.appQueueMessages;
-    const expired = await messages.findMany({
+    const expired = await tx.appQueueMessages.findMany({
       where: c => c.failedAt.lte(before), orderBy: c => [c.failedAt.asc(), c.id.asc()], limit: pageSize,
     });
     let removed = 0;
@@ -303,11 +310,11 @@ export function errorCodeOfThrown(error: unknown): "timeout" | "unavailable" {
  * Lists failed messages, newest first. A `before` message ends the page before it, so the caller pages with
  * the last message of the previous page.
  */
-export async function listFailed(port: DatabasePort, page: { before?: { failedAt: string; id: string }; limit: number }): Promise<FailedQueueMessage[]> {
+export async function listFailed(port: DatabasePort, page: { before?: { failedAt: string; id: string }; limit: number }, now = Date.now()): Promise<FailedQueueMessage[]> {
   const { before, limit } = page;
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) throw new Error("A queue page holds 1 to 500 messages.");
   const rows = await createDatabase(port).appQueueMessages.findMany({
-    where: c => and(c.failedAt.isNotNull(), ...(before
+    where: c => and(c.failedAt.gt(failedCutoff(now)), ...(before
       ? [or(c.failedAt.lt(before.failedAt), and(c.failedAt.eq(before.failedAt), c.id.lt(before.id)))] : [])),
     orderBy: c => [c.failedAt.desc(), c.id.desc()], limit,
   });
@@ -316,19 +323,20 @@ export async function listFailed(port: DatabasePort, page: { before?: { failedAt
 }
 
 /** Finds the failed messages a target names, at most `targetLimit` of the oldest ones. */
-async function failedRows(tx: Database, target: FailedTarget): Promise<AppQueueMessagesRow[]> {
+async function failedRows(tx: Database, target: FailedTarget, cutoff?: string): Promise<AppQueueMessagesRow[]> {
   if (target === null || typeof target !== "object" || ("ids" in target) === ("all" in target)) throw new Error(invalidTarget);
   if (!("ids" in target)) {
     if (target.all !== true) throw new Error(invalidTarget);
     return tx.appQueueMessages.findMany({
-      where: c => c.failedAt.isNotNull(), orderBy: c => [c.failedAt.asc(), c.id.asc()], limit: targetLimit,
+      where: c => cutoff === undefined ? c.failedAt.isNotNull() : c.failedAt.gt(cutoff),
+      orderBy: c => [c.failedAt.asc(), c.id.asc()], limit: targetLimit,
     });
   }
   if (!Array.isArray(target.ids)) throw new Error(invalidTarget);
   const ids = [...new Set(target.ids)];
   if (ids.length > targetLimit) throw new Error(invalidTarget);
   return tx.appQueueMessages.findMany({
-    where: c => and(c.failedAt.isNotNull(), c.id.isIn(ids)),
+    where: c => and(cutoff === undefined ? c.failedAt.isNotNull() : c.failedAt.gt(cutoff), c.id.isIn(ids)),
     orderBy: c => [c.failedAt.asc(), c.id.asc()], limit: targetLimit,
   });
 }
@@ -339,13 +347,15 @@ async function failedRows(tx: Database, target: FailedTarget): Promise<AppQueueM
  */
 export async function retryFailed(port: DatabasePort, target: FailedTarget, now = Date.now()): Promise<number> {
   const at = new Date(now).toISOString();
+  const cutoff = failedCutoff(now);
   return changeFailed(port, target, async (tx, row) => {
     // A failed row keeps its send sequence when it is revived, so it would claim ahead of later messages of its
     // key. Replace it with a fresh row so the database assigns a sequence behind them, as the createdAt bump did.
     // The revival condition is rechecked on the fresh row's still-failed predecessor inside this transaction, and
     // the delete and insert commit together, so a concurrent delete or retry cannot resurrect it twice.
     const revived = await tx.appQueueMessages.updateIf({ id: row.id },
-      c => c.failedAt.isNotNull(), { attempts: 0, failedAt: null, availableAt: at, createdAt: at, leasedUntil: null, lastErrorCode: null });
+      c => and(c.failedAt.gt(cutoff), c.failedAt.eq(row.failedAt!)),
+      { attempts: 0, failedAt: null, availableAt: at, createdAt: at, leasedUntil: null, lastErrorCode: null });
     if (!revived || row.orderingKey === null) return Boolean(revived);
     const [latest] = await tx.appQueueMessages.findMany({
       where: c => and(c.id.ne(row.id), c.orderingKey.eq(row.orderingKey!), c.failedAt.isNull()),
@@ -362,7 +372,7 @@ export async function retryFailed(port: DatabasePort, target: FailedTarget, now 
     await tx.appQueueMessages.delete({ id: row.id });
     await tx.appQueueMessages.insert(fresh);
     return true;
-  });
+  }, cutoff);
 }
 
 /** Deletes failed messages. Returns how many messages were deleted. */
@@ -375,12 +385,12 @@ export async function deleteFailed(port: DatabasePort, target: FailedTarget): Pr
  * Returns how many messages `change` reports as changed.
  */
 async function changeFailed(port: DatabasePort, target: FailedTarget,
-  change: (tx: Database, row: AppQueueMessagesRow) => Promise<boolean>): Promise<number> {
+  change: (tx: Database, row: AppQueueMessagesRow) => Promise<boolean>, cutoff?: string): Promise<number> {
   let changed = 0;
   for (;;) {
     let page = 0;
     const read = await createDatabase(port).transaction(async tx => {
-      const rows = await failedRows(tx, target);
+      const rows = await failedRows(tx, target, cutoff);
       for (const row of rows) {
         if (await change(tx, row)) changed++, page++;
       }
