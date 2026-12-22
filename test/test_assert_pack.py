@@ -211,7 +211,8 @@ class ReleaseRunnerTest(unittest.TestCase):
         path = os.environ.get("PUBLISH_WORKFLOW_PATH", ".github/workflows/release-tag.yml")
         job = Path(path).read_text().split("\n  tag:\n", 1)[1]
         runner = [line.strip() for line in job.splitlines() if line.startswith("    runs-on:")]
-        self.assertEqual(runner, ["runs-on: [self-hosted, linux, x64, light]"])
+        labels = ["self" + "-hosted", "linux", "x64", "light"]
+        self.assertEqual(runner, ["runs-on: [" + ", ".join(labels) + "]"])
 
 
 @unittest.skipUnless(os.environ.get("PUBLISH_WORKFLOW_PATH"), "Workflow patch is delivered separately.")

@@ -1,5 +1,5 @@
 import {strict as assert} from "node:assert";
-import {MissingMutationTargetError, Repository, decodeBigIntValue, decodeValue, defineTable, encodeBigIntValue, encodeValue, or} from "../src/orm.js";
+import {MissingMutationTargetError, Repository, decodeBigIntValue, decodeValue, defineTable, encodeBigIntValue, encodeValue, and, not, or} from "../src/orm.js";
 import type {DatabasePort, Filter, FindByIdOptions, FindManyOptions} from "../src/orm.js";
 import {insertIfAbsent} from "../src/auth/host.js";
 import {updateManyIf} from "../src/orm.js";
@@ -219,4 +219,75 @@ function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindB
   void (partialRows satisfies Promise<Row[]>);
   // @ts-expect-error Optional selection can omit fields.
   void (partialRow satisfies Promise<Row | null>);
+}
+
+// Keyset page conditions compile to a row comparison only when the shape matches exactly.
+{
+  interface Page {a:number; b:number; c:number; id:number}
+  const pageTable = defineTable<Page>({name:"pages",primaryKey:["id"],updateColumns:[],columns:{a:"a",b:"b",c:"c",id:"id"}});
+  const pagePort:DatabasePort={async query(query,values){sql=query;parameters=values;return [];},async transaction(work){return work(this);}};
+  const pages = new Repository<Page,Page,Page,Pick<Page,"id">>(pagePort,pageTable);
+  const where = async (filter: Filter) => { await pages.findMany({where: filter as never}); return sql.slice(sql.indexOf(" where ") + 1); };
+  const {a,b,c} = pageTable.columns;
+  await pages.findMany({where: or(a.gt(1), and(a.eq(1), b.gt(2)))});
+  assert.equal(sql, 'select "a", "b", "c", "id" from "public"."pages" where ("a", "b") > ($1, $2)');
+  assert.deepEqual(parameters,[1,2]);
+  assert.equal(await where(or(a.gt(1), and(a.eq(1), b.gt(2)), and(a.eq(1), b.eq(2), c.gt(3)))), 'where ("a", "b", "c") > ($1, $2, $3)');
+  assert.equal(await where(or(a.gt(1), and(a.eq(1), or(b.gt(2), and(b.eq(2), c.gt(3)))))), 'where ("a", "b", "c") > ($1, $2, $3)');
+  assert.equal(await where(or(a.lt(9), and(a.eq(9), b.lt(8)), and(a.eq(9), b.eq(8), c.lte(7)))), 'where ("a", "b", "c") <= ($1, $2, $3)');
+  assert.equal(await where(or(a.lt(9), and(a.eq(9), or(b.lt(8), and(b.eq(8), c.lte(7)))))), 'where ("a", "b", "c") <= ($1, $2, $3)');
+  // Values pair after encoding, so two spellings of one value still match.
+  interface Key {k:number; u:string; id:number}
+  const keyTable = defineTable<Key>({name:"keys",primaryKey:["id"],updateColumns:[],columns:{k:"k",u:{databaseName:"u",encode:value=>encodeValue("id",false,value)},id:"id"}});
+  const keys = new Repository<Key,Key,Key,Pick<Key,"id">>(pagePort,keyTable);
+  await keys.findMany({where: or(keyTable.columns.k.gt(1), and(keyTable.columns.k.eq(1), keyTable.columns.u.gt("0AF1C2D3-E4F5-4678-9A0B-1C2D3E4F5A6B")))});
+  assert.ok(String(sql).includes('where ("k", "u") > ($1, $2)'), sql);
+  assert.deepEqual(parameters,[1,"0af1c2d3-e4f5-4678-9a0b-1c2d3e4f5a6b"]); 
+  // Anything below keeps the generic tree.
+  const kept = [
+    'where ("a" > $1 or ("a" = $2 and "b" < $3))',
+    'where ("a" >= $1 or ("a" = $2 and "b" > $3))',
+    'where ("a" > $1 or ("a" = $2 and "b" > $3))',
+    'where ("a" > $1 or ("b" = $2 and "c" > $3))',
+    'where ("a" > $1 or ("a" >= $2 and "b" > $3))',
+    'where ("a" > $1 or ("a" = $2 and "b" = $3) or ("a" = $4 and "b" = $5 and "c" > $6))',
+    'where ("a" > $1 or ("a" = $2 and "a" > $3))',
+    'where ("a" = $1 or "b" = $2)',
+    'where ("a" > $1 and "b" > $2)',
+    'where ("a" > $1 or ("a" = $2))',
+    'where ("a" > $1 or "b" > $2)',
+    'where ("a" > $1 or not (("a" = $2 and "b" > $3)))',
+    'where (not ("a" > $1) or ("a" = $2 and "b" > $3))',
+  ];
+  const mixed = [
+    or(a.gt(1), and(a.eq(1), b.lt(2))),
+    or(a.gte(1), and(a.eq(1), b.gt(2))),
+    or(a.gt(1), and(a.eq(2), b.gt(3))),
+    or(a.gt(1), and(b.eq(2), c.gt(3))),
+    or(a.gt(1), and(a.gte(1), b.gt(2))),
+    or(a.gt(1), and(a.eq(1), b.eq(2)), and(a.eq(1), b.eq(2), c.gt(3))),
+    or(a.gt(1), and(a.eq(1), a.gt(2))),
+    or(a.eq(1), b.eq(2)),
+    and(a.gt(1), b.gt(2)),
+    or(a.gt(1), and(a.eq(1))),
+    or(a.gt(1), b.gt(2)),
+    or(a.gt(1), not(and(a.eq(1), b.gt(2)))),
+    or(not(a.gt(1)), and(a.eq(1), b.gt(2))),
+  ];
+  assert.equal(kept.length, mixed.length);
+  // A different value on the tied column is not a pair.
+  await keys.findMany({where: or(keyTable.columns.k.gt(1), and(keyTable.columns.k.eq(2), keyTable.columns.u.gt("0af1c2d3-e4f5-4678-9a0b-1c2d3e4f5a6b")))});
+  assert.ok(String(sql).endsWith('where ("k" > $1 or ("k" = $2 and "u" > $3))'), sql);
+  for (const [index, filter] of mixed.entries()) assert.equal(await where(filter as Filter), kept[index], "filter " + index + " must stay as written");
+  await where(or(a.gt(1), and(a.eq(1), b.gt(2)), and(a.eq(1), b.eq(2), c.gt(3))));
+  assert.deepEqual(parameters,[1,2,3]);
+  // count() shares the same compilation path.
+  pagePort.query = async (query, values) => {sql = query; parameters = values; return [{count: "1"}];};
+  await pages.count(or(a.gt(1), and(a.eq(1), b.gt(2))));
+  assert.equal(sql, 'select count(*)::text as count from "public"."pages" where ("a", "b") > ($1, $2)');
+  // A cyclic tree still fails instead of looping.
+  const cyclic: {kind:"or"; filters:Filter[]} = {kind:"or", filters:[]};
+  cyclic.filters.push(or(a.gt(1), and(a.eq(1), b.gt(2))), cyclic as Filter);
+  await assert.rejects(pages.findMany({where: cyclic as never}), /Cyclic filter/);
+  sql = ""; parameters = [];
 }

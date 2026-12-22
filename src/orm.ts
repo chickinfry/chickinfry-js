@@ -58,6 +58,12 @@ interface NotFilter {
   readonly filter: Filter;
 }
 
+interface KeysetStep {
+  readonly column: AnyColumn;
+  readonly operator: ComparisonOperator;
+  readonly value: unknown;
+}
+
 export type Filter = ComparisonFilter | InFilter | NullFilter | LogicalFilter | NotFilter;
 
 export interface Order {
@@ -777,6 +783,10 @@ function compileFilter(
         if (!Array.isArray(filter.filters) || filter.filters.length === 0) {
           throw new Error("A logical filter requires at least one child.");
         }
+        if (filter.kind === "or") {
+          const steps = matchKeysetSteps(filter, table, ancestors);
+          if (steps) return compileKeysetSteps(steps, parameters, alias);
+        }
         return `(${filter.filters.map((child) => compileFilter(child, table, parameters, ancestors, alias)).join(` ${filter.kind} `)})`;
       }
       case "not":
@@ -792,6 +802,104 @@ function compileFilter(
 function columnReference(databaseName: string, alias?: string): string {
   const column = quoteIdentifier(databaseName, "column");
   return alias === undefined ? column : `${alias}.${column}`;
+}
+
+/**
+ * Recognizes the keyset page condition or(c1 > v1, and(c1 = v1, c2 > v2), ...) and its nested
+ * form. Returns the ordered steps when every equality pairs the same column with the same
+ * encoded value and all comparisons point the same way, otherwise null so the caller keeps
+ * the original filter tree.
+ */
+function matchKeysetSteps(filter: LogicalFilter, table: object, ancestors: Set<object>): KeysetStep[] | null {
+  if (!Array.isArray(filter.filters) || filter.filters.length < 2) return null;
+  const seen = new Set<object>(ancestors);
+  const encoded = new Map<object, KeysetStep | null>();
+  const leaf = (node: Filter): KeysetStep | null => {
+    if (typeof node !== "object" || node === null || seen.has(node)) return null;
+    seen.add(node);
+    if (node.kind !== "comparison") return null;
+    if (!encoded.has(node)) {
+      try {
+        encoded.set(node, encodeComparison(node, table));
+      } catch {
+        encoded.set(node, null);
+      }
+    }
+    return encoded.get(node) ?? null;
+  };
+  const isStrict = (step: KeysetStep) => step.operator === ">" || step.operator === ">=" || step.operator === "<" || step.operator === "<=";
+  const sameColumnValue = (step: KeysetStep, head: KeysetStep) =>
+    step.operator === "=" && step.column === head.column && sameEncodedValue(step.value, head.value);
+
+  // or(c1 > v1, and(c1 = v1, or(c2 > v2, and(c2 = v2, c3 > v3))))
+  const nested = (node: Filter): KeysetStep[] | null => {
+    const head = leaf(node);
+    if (head) return isStrict(head) ? [head] : null;
+    // A conjunction with several remaining terms stands for or(first term, and(rest)).
+    const branch = node.kind === "and" && Array.isArray(node.filters) && node.filters.length >= 2
+      ? {kind: "or", filters: [node.filters[0]!, {kind: "and", filters: node.filters.slice(1)}]}
+      : node;
+    if (branch.kind !== "or" || !Array.isArray(branch.filters) || branch.filters.length !== 2) return null;
+    const first = leaf(branch.filters[0]!);
+    if (!first || !isStrict(first)) return null;
+    const rest = branch.filters[1]!;
+    if (rest.kind !== "and" || !Array.isArray(rest.filters) || rest.filters.length < 2) return null;
+    const tied = leaf(rest.filters[0]!);
+    if (!tied || !sameColumnValue(tied, first)) return null;
+    const tail = rest.filters.length === 2 ? rest.filters[1]! : {kind: "and", filters: rest.filters.slice(1)};
+    const next = nested(tail);
+    return next ? [first, ...next] : null;
+  };
+
+  // or(c1 > v1, and(c1 = v1, c2 > v2), and(c1 = v1, c2 = v2, c3 > v3))
+  const flat = (): KeysetStep[] | null => {
+    const steps: KeysetStep[] = [];
+    for (const [index, child] of filter.filters.entries()) {
+      const terms = child.kind === "comparison" ? [child] : child.kind === "and" ? child.filters : null;
+      if (!terms || terms.length !== index + 1) return null;
+      for (let position = 0; position < index; position += 1) {
+        const term = leaf(terms[position]!);
+        if (!term || !sameColumnValue(term, steps[position]!)) return null;
+      }
+      const last = leaf(terms[index]!);
+      if (!last || !isStrict(last)) return null;
+      steps.push(last);
+    }
+    return steps;
+  };
+
+  const steps = nested(filter) ?? flat();
+  if (!steps || new Set(steps.map((step) => step.column)).size !== steps.length) return null;
+  const last = steps[steps.length - 1]!;
+  const body = steps.slice(0, -1);
+  const ascending = last.operator === ">" || last.operator === ">=";
+  const descending = last.operator === "<" || last.operator === "<=";
+  if (!(ascending || descending) || !body.every((step) => step.operator === (ascending ? ">" : "<"))) return null;
+  return steps;
+}
+
+function compileKeysetSteps(steps: readonly KeysetStep[], parameters: unknown[], alias?: string): string {
+  const columns = steps.map((step) => columnReference(step.column.databaseName, alias));
+  const placeholders = steps.map((step) => {
+    parameters.push(step.value);
+    return `$${parameters.length}`;
+  });
+  return `(${columns.join(", ")}) ${steps[steps.length - 1]!.operator} (${placeholders.join(", ")})`;
+}
+
+function sameEncodedValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (!(left instanceof Uint8Array) || !(right instanceof Uint8Array) || left.length !== right.length) return false;
+  return left.every((byte, index) => byte === right[index]);
+}
+
+function encodeComparison(filter: ComparisonFilter, table: object): KeysetStep {
+  const column = validateTableColumn(filter.column, table);
+  const operator = validateComparisonOperator(filter.operator);
+  if (filter.value === undefined || filter.value === null) throw new Error("Filter values cannot be null or undefined; use isNull or isNotNull.");
+  const value = column.encodeDatabaseValue(filter.value);
+  if (value === null) throw new Error("Use isNull or isNotNull for SQL NULL.");
+  return {column, operator, value};
 }
 
 function validateComparisonOperator(value: unknown): ComparisonOperator {

@@ -26,6 +26,25 @@ exercises the SDK's existing generation guard. Runtime source and public package
 exports are unchanged. None of this directory is included by `npm pack`.
 
 Run the driver checks with `node --test conformance/driver/test.mjs`.
+
+`alpha-flow.mjs` adds case `AF-01` for the basic customer flow: a browser
+client signs up, confirms the verification email, signs in, saves a record,
+reads it back in a separate request, and reports the queued job. Pass the
+generated browser client directory with `--browser-sdk`; the directory exports
+`createBrowserClient`. The runner sends `alpha-flow.*` commands in order and
+supplies two facts the client cannot see: the code exactly as the mail shows it
+(`alpha-flow.verify`) and one row per queued job (`alpha-flow.queue-observe`).
+`alpha-flow.report` returns the observations under fixed keys, in
+`alphaFlowSteps` order, with `not-run` for steps that were not reached.
+
+`alpha-flow.signup` takes `email` and `passwordRef`, and `alpha-flow.signin`
+takes an optional `passwordRef` that defaults to the sign-up one. The value
+comes from the credentials the runner passes on fd 3, never from the command
+line, and the report never contains it. A step reports `ok` with a fixed list of
+facts, `sdk-error` with the HTTP status and SDK error code, or `unexpected-ok`
+when `session-after-logout` or `fetch-missing` succeeds. Any other
+failure stops the case. The driver does not read expected values. Another
+language driver reports the same keys for the same commands.
 The shared CLI runner rewrites only `driverCommit` in `driver.json` to the
 reviewed registry commit; its complete hashed runtime and driver input list is
 verified before execution. Recreate that list after changing any listed input.

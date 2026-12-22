@@ -6,6 +6,7 @@ import {test} from "node:test";
 import {Driver, RecoveryFailure, DecodeFailure} from "./main.mjs";
 import {fileURLToPath} from "node:url";
 import {instrument, install} from "./hooks.mjs";
+import {AlphaFlow, alphaFlowSteps, alphaFlowVersion} from "./alpha-flow.mjs";
 
 test("base SDK cases remain explicitly unimplemented in this skeleton", async () => {
   const driver = new Driver({}, {});
@@ -111,4 +112,162 @@ test("driver manifest hashes match disk and cover transitive local imports", () 
       }
     }
   }
+});
+
+// alphaFlowClient is a state machine shaped like the generated browser client.
+function alphaFlowClient() {
+  const state = {signedIn: false, verified: false, code: "", calls: []};
+  const unauthenticated = () => Object.assign(new Error("Operation failed (invalid_token, HTTP 401)."), {code: "invalid_token", status: 401});
+  const call = (name) => state.calls.push(name);
+  const session = async () => {
+    call("session");
+    if (!state.signedIn) throw unauthenticated();
+    return {email: "runner@example.test", emailVerified: true, sessionId: "session"};
+  };
+  return {state, client: {
+    auth: {
+      async signup(input) { call("signup"); state.email = input.email; state.password = input.password; return {accepted: true, attempt: "attempt"}; },
+      async verifyEmail(input) {
+        call("verifyEmail");
+        if (input.attempt !== "attempt") throw Object.assign(new Error(), {code: "invalid_code", status: 400});
+        if (input.code !== "123456") throw Object.assign(new Error(), {code: "invalid_code", status: 400});
+        state.verified = true;
+        state.signedIn = true;
+        return {emailVerified: true};
+      },
+      session,
+      async logout() { call("logout"); if (state.logoutKeepsSession) return {status: "ok"}; if (!state.signedIn) throw unauthenticated(); state.signedIn = false; return {status: "ok"}; },
+      async signin(input) { call("signin"); if (input.password !== state.password) throw Object.assign(new Error(), {code: "invalid_credentials", status: 401}); state.signedIn = true; return {email: state.email, emailVerified: state.verified}; },
+    },
+    notes: {
+      async create(input) { call("create"); if (!state.signedIn) throw unauthenticated(); state.body = input.body; return {id: "note", body: input.body, email: state.email, sessionId: "session"}; },
+      async get(input) { call("get"); if (!state.signedIn) throw unauthenticated(); if (input.id !== "note" && !state.fetchMissingWorks) throw Object.assign(new Error(), {code: "note_not_found", status: 404}); return {id: "note", body: state.body}; },
+    },
+  }};
+}
+
+// bootstrap parses fd 3 the way conformance/driver/main.mjs does.
+function bootstrap(lines) {
+  const credentials = new Map();
+  for (const line of lines.filter(Boolean)) {
+    const record = JSON.parse(line);
+    if (typeof record.ref !== "string" || typeof record.value !== "string") throw new Error("invalid_reference");
+    credentials.set(record.ref, record.value);
+  }
+  return credentials;
+}
+
+// send is the real path: one JSON line on stdin.
+const send = (flow, command, args) => flow.command(command, JSON.parse(JSON.stringify(args)));
+const credentials = () => bootstrap([JSON.stringify({ref: "pw", value: "runner-password"})]);
+
+test("alpha flow reports every step in a fixed order without responses or credentials", async () => {
+  const {client, state} = alphaFlowClient();
+  const flow = new AlphaFlow(client, credentials());
+  const handshake = await send(flow, "handshake", {protocolVersions: [2], requiredCapabilities: ["alpha-flow"]});
+  assert.equal(handshake.driverVersion, alphaFlowVersion);
+  assert.ok(handshake.capabilities.includes("alpha-flow"));
+  assert.deepEqual(await send(flow, "alpha-flow.signup", {email: "runner@example.test", passwordRef: "pw"}), {status: "ok", accepted: true, attempt: true});
+  assert.equal(state.password, "runner-password");
+  assert.deepEqual(await send(flow, "alpha-flow.verify", {code: "123 456"}), {status: "ok", codeShape: "spaced", acceptedAsMailed: false, emailVerified: true});
+  assert.deepEqual(await send(flow, "alpha-flow.session", {as: "sessionAfterVerify", after: "verify"}), {status: "ok", emailMatches: true, emailVerified: true, sessionPresent: true});
+  assert.deepEqual(await send(flow, "alpha-flow.logout", {}), {status: "ok"});
+  assert.deepEqual(await send(flow, "alpha-flow.session-after-logout", {}), {status: "sdk-error", httpStatus: 401, code: "invalid_token"});
+  assert.deepEqual(await send(flow, "alpha-flow.signin", {}), {status: "ok", emailMatches: true, emailVerified: true});
+  assert.deepEqual(await send(flow, "alpha-flow.session", {as: "sessionAfterSignin", after: "signin"}), {status: "ok", emailMatches: true, emailVerified: true, sessionPresent: true});
+  assert.deepEqual(await send(flow, "alpha-flow.save", {body: "hello"}), {status: "ok", id: true, bodyMatches: true});
+  assert.deepEqual(await send(flow, "alpha-flow.fetch", {}), {status: "ok", idMatches: true, bodyMatches: true});
+  assert.deepEqual(await send(flow, "alpha-flow.fetch-missing", {id: "missing"}), {status: "sdk-error", httpStatus: 404, code: "note_not_found"});
+  assert.deepEqual(await send(flow, "alpha-flow.queue-observe", {rows: [{operation: "notes.process", attempts: 0, state: "pending"}]}), {status: "ok", accepted: 1, rows: [{operation: "notes.process", attempts: 0, state: "pending"}]});
+  const report = await send(flow, "alpha-flow.report", {});
+  assert.equal(report.caseId, "AF-01");
+  assert.deepEqual(Object.keys(report.observations), [...alphaFlowSteps, "queue"]);
+  assert.deepEqual(Object.keys(report.observations.sessionAfterSignin), ["status", "emailMatches", "emailVerified", "sessionPresent"]);
+  assert.doesNotMatch(JSON.stringify(report), /runner-password|runner@example|"session"|sessionId/);
+  assert.deepEqual(state.calls, ["signup", "verifyEmail", "verifyEmail", "session", "logout", "session", "signin", "session", "create", "get", "get"]);
+});
+
+test("alpha flow reads the password only from the fd 3 credentials", async () => {
+  const {client, state} = alphaFlowClient();
+  const flow = new AlphaFlow(client, credentials());
+  await assert.rejects(send(flow, "alpha-flow.signup", {email: "runner@example.test"}), /invalid_args/);
+  await assert.rejects(send(flow, "alpha-flow.signup", {email: "runner@example.test", password: "runner-password"}), /invalid_args/);
+  await assert.rejects(send(flow, "alpha-flow.signup", {email: "runner@example.test", password: {ref: "pw"}}), /invalid_args/);
+  await assert.rejects(send(flow, "alpha-flow.signup", {email: "runner@example.test", passwordRef: "unknown"}), /invalid_reference/);
+  const empty = new AlphaFlow(alphaFlowClient().client, bootstrap([JSON.stringify({ref: "empty", value: ""})]));
+  await assert.rejects(send(empty, "alpha-flow.signup", {email: "runner@example.test", passwordRef: "empty"}), /invalid_reference/);
+  assert.equal(state.calls.length, 0);
+  await send(flow, "alpha-flow.signup", {email: "runner@example.test", passwordRef: "pw"});
+  await assert.rejects(send(flow, "alpha-flow.signup", {email: "again@example.test", passwordRef: "pw"}), /invalid_args/);
+  await send(flow, "alpha-flow.verify", {code: "123456"});
+  await send(flow, "alpha-flow.session", {as: "sessionAfterVerify", after: "verify"});
+  await send(flow, "alpha-flow.logout", {});
+  const wrong = new AlphaFlow(client, bootstrap([JSON.stringify({ref: "other", value: "wrong"})]));
+  wrong.steps = new Map(flow.steps); wrong.steps.delete("signin");
+  wrong.email = flow.email;
+  assert.deepEqual(await send(wrong, "alpha-flow.signin", {passwordRef: "other"}), {status: "sdk-error", httpStatus: 401, code: "invalid_credentials"});
+  await assert.rejects(send(flow, "alpha-flow.save", {body: "hello"}), /invalid_args/);
+});
+
+test("alpha flow refuses steps out of order and malformed observations", async () => {
+  const {client} = alphaFlowClient();
+  const flow = new AlphaFlow(client, credentials());
+  await assert.rejects(send(flow, "handshake", {protocolVersions: [1]}), /protocol_mismatch/);
+  await assert.rejects(send(flow, "alpha-flow.verify", {code: "123 456"}), /invalid_args/);
+  await assert.rejects(send(flow, "alpha-flow.verify", {code: "12345"}), /invalid_args/);
+  assert.throws(() => new AlphaFlow({}), /invalid_args/);
+  assert.equal((await send(flow, "alpha-flow.report", {})).observations.signup.status, "not-run");
+  await send(flow, "alpha-flow.signup", {email: "runner@example.test", passwordRef: "pw"});
+  await assert.rejects(send(flow, "alpha-flow.fetch", {}), /invalid_args/);
+  await assert.rejects(send(flow, "alpha-flow.fetch-missing", {id: ""}), /invalid_args/);
+  await assert.rejects(send(flow, "alpha-flow.queue-observe", {rows: [{operation: "notes.process", attempts: 0, state: "done"}]}), /invalid_args/);
+  await assert.rejects(send(flow, "alpha-flow.session-after-logout", {}), /invalid_args/);
+  await assert.rejects(send(flow, "client.call", {}), /unimplemented/);
+});
+
+test("alpha flow reports a fixed value when a step that must fail succeeds", async () => {
+  const {client, state} = alphaFlowClient();
+  const flow = new AlphaFlow(client, credentials());
+  await send(flow, "alpha-flow.signup", {email: "runner@example.test", passwordRef: "pw"});
+  await send(flow, "alpha-flow.verify", {code: "123456"});
+  await send(flow, "alpha-flow.session", {as: "sessionAfterVerify", after: "verify"});
+  state.logoutKeepsSession = true;
+  assert.deepEqual(await send(flow, "alpha-flow.logout", {}), {status: "ok"});
+  assert.deepEqual(await send(flow, "alpha-flow.session-after-logout", {}), {status: "unexpected-ok"});
+  await send(flow, "alpha-flow.signin", {});
+  await send(flow, "alpha-flow.save", {body: "hello"});
+  state.fetchMissingWorks = true;
+  assert.deepEqual(await send(flow, "alpha-flow.fetch-missing", {id: "missing"}), {status: "unexpected-ok"});
+  const report = JSON.stringify(await send(flow, "alpha-flow.report", {}));
+  assert.doesNotMatch(report, /"session"|sessionId|runner@example/);
+});
+
+test("alpha flow stops on errors that are not SDK errors", async () => {
+  const {client} = alphaFlowClient();
+  const flow = new AlphaFlow(client, credentials());
+  const refused = Object.assign(new Error("connect ECONNREFUSED"), {code: "ECONNREFUSED"});
+  client.auth.signup = async () => { throw refused; };
+  await assert.rejects(send(flow, "alpha-flow.signup", {email: "runner@example.test", passwordRef: "pw"}), refused);
+  assert.deepEqual((await send(flow, "alpha-flow.report", {})).observations.signup, {status: "not-run"});
+});
+
+test("AF-01 runs through the shared driver with the fd 3 credentials", async () => {
+  const plain = new Driver({}, {});
+  await assert.rejects(plain.command("handshake", {caseId: "AF-01", protocolVersions: [2]}), /unimplemented/);
+  const created = [];
+  const {client} = alphaFlowClient();
+  const driver = new Driver({}, {}, undefined, credentials(), async () => ({createBrowserClient(origin) {
+    created.push(origin);
+    return client;
+  }}));
+  const wire = (command, args) => driver.command(command, JSON.parse(JSON.stringify(args)));
+  const handshake = await wire("handshake", {caseId: "AF-01", protocolVersions: [2], requiredCapabilities: ["alpha-flow"]});
+  assert.ok(handshake.capabilities.includes("alpha-flow"));
+  await assert.rejects(wire("client.create", {caseId: "AF-01", clientRef: "web", origin: "http://localhost:4173"}), /invalid_args/);
+  await assert.rejects(wire("alpha-flow.signup", {caseId: "AF-01", email: "runner@example.test", passwordRef: "pw"}), /invalid_reference/);
+  await wire("client.create", {caseId: "AF-01", clientRef: "web", origin: "http://127.0.0.1:4173"});
+  assert.deepEqual(created, ["http://127.0.0.1:4173"]);
+  const signup = await wire("alpha-flow.signup", {caseId: "AF-01", email: "runner@example.test", passwordRef: "pw"});
+  assert.equal(signup.status, "ok");
+  assert.equal((await wire("alpha-flow.report", {caseId: "AF-01"})).observations.verify.status, "not-run");
 });

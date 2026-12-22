@@ -9,20 +9,24 @@
   },
   "files": [
     {
+      "path": "conformance/driver/alpha-flow.mjs",
+      "sha256": "140efaa907f944fbda68cf61935301ce960236ca360802600c23e85647dd0781"
+    },
+    {
       "path": "conformance/driver/hooks.mjs",
       "sha256": "32797bcb55cafc1ce83e9fce39adf95caba5d6288c456cffe3326ab25484ed7e"
     },
     {
       "path": "conformance/driver/main.mjs",
-      "sha256": "fb2376a99771b7669faa8094fb9aad32c38e3b8accde411921ad5ae270ff7ec0"
+      "sha256": "6b5b3cb9cbae66d8e3049dc3e047ca128a7e7aa594d9fd1277901a525d2a5379"
     },
     {
       "path": "package-lock.json",
-      "sha256": "aabc423c2717b96b0efb9e23cddf2aaef5f4b5a2e9df56780a045f469e03c004"
+      "sha256": "e92470cc86036ed348fa621cd9a70a16acf344742380d939254e1dba3eefc98c"
     },
     {
       "path": "package.json",
-      "sha256": "ba5106b2722e9d07a9079f6b26973967540f52ede896c68d53f95ff105a122fa"
+      "sha256": "5eee1ac336c987f685625655c6389748c8bfc5dd00b2ae29e83bc02d6be95baf"
     },
     {
       "path": "src/auth/abuse-limits.ts",
@@ -154,7 +158,7 @@
     },
     {
       "path": "src/orm.ts",
-      "sha256": "0229adb60218a14515029d3ea0173dc63efca31d7a82c918f69b390df609fbbc"
+      "sha256": "1bec38640a8537aa16a586b8f93db27c46b71e8f127e6c827ded7664f6c205b2"
     },
     {
       "path": "src/realtime/client.ts",

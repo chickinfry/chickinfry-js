@@ -5,6 +5,7 @@ import {createInterface} from "node:readline";
 import {fileURLToPath} from "node:url";
 import {join, resolve} from "node:path";
 import {hookKey, install} from "./hooks.mjs";
+import {AlphaFlow, alphaFlowCapabilities, alphaFlowCase} from "./alpha-flow.mjs";
 
 export const driverVersion = "typescript-realtime-v1";
 const capabilities = ["client.create", "client.call", "realtime-v1"];
@@ -31,11 +32,12 @@ export class Driver {
   httpRequests = 0;
   httpStatus = null;
 
-  constructor(sdk, runtime, sessionSDK, credentials = new Map()) {
+  constructor(sdk, runtime, sessionSDK, credentials = new Map(), browserSDK) {
     this.sdk = sdk;
     this.runtime = runtime;
     this.sessionSDK = sessionSDK;
     this.credentials = credentials;
+    this.browserSDK = browserSDK;
     this.hook = {
       gap: () => { this.mark(++this.gaps === 1 ? "gap-received" : "gap-received-again"); },
       overflow: () => this.mark("overflow-received"),
@@ -144,6 +146,7 @@ export class Driver {
   }
 
   async command(command, args) {
+    if (args.caseId === alphaFlowCase) return this.alphaFlowCommand(command, args);
     if (command === "handshake" && args.requiredCapabilities?.includes("signup.device") && this.sessionSDK) {
       if (!args.protocolVersions?.includes(2)) throw new Error("protocol_mismatch");
       return {protocolVersion: 2, driverVersion, capabilities: ["client.create", "client.call", "signup.device"]};
@@ -211,6 +214,29 @@ export class Driver {
       default: throw new Error("unimplemented");
     }
     return {accepted: true};
+  }
+
+  // alphaFlowCommand serves AF-01 with the generated browser client. The runner
+  // reads the mailed code and the queue table and passes both back as commands.
+  async alphaFlowCommand(command, args) {
+    if (command === "handshake") {
+      if (!args.protocolVersions?.includes(2)) throw new Error("protocol_mismatch");
+      if (!this.browserSDK) throw new Error("unimplemented");
+      this.alphaFlow ??= new AlphaFlow({auth: {}, notes: {}}, this.credentials);
+      return await this.alphaFlow.command(command, args);
+    }
+    if (command === "client.create") {
+      if (this.alphaFlowActive || this.clients.has(args.clientRef) || !this.browserSDK) throw new Error("invalid_args");
+      const origin = new URL(args.origin);
+      if (origin.protocol !== "http:" || origin.hostname !== "127.0.0.1" || origin.origin !== args.origin) throw new Error("invalid_args");
+      const {createBrowserClient} = await this.browserSDK();
+      this.alphaFlow = new AlphaFlow(createBrowserClient(origin.origin), this.credentials);
+      this.alphaFlowActive = true;
+      this.clients.set(args.clientRef, {client: this.alphaFlow.client, transport: "browser", origin: origin.origin});
+      return {clientRef: args.clientRef, constructorNetworkRequests: 0};
+    }
+    if (!this.alphaFlowActive) throw new Error("invalid_reference");
+    return await this.alphaFlow.command(command, args);
   }
 
   async signupDeviceCommand(command, args) {
@@ -354,8 +380,9 @@ export function observeSockets(driver) {
 async function main() {
   const options = new Map();
   for (let index = 2; index < process.argv.length; index += 2) options.set(process.argv[index], process.argv[index + 1]);
+  const browserSdkOption = "--browser-sdk";
   if (!options.has("--plain-sdk") || !options.has("--auth-sdk") ||
-      (options.size !== 2 && (options.size !== 3 || !options.has("--required-auth-sdk"))))
+      [...options.keys()].some(key => !["--plain-sdk", "--auth-sdk", "--required-auth-sdk", browserSdkOption].includes(key)))
     throw new Error("invalid_args");
   // Credentials arrive only on fd 3; RT-DX-01 uses its anonymous fixture.
   const bootstrap = readFileSync(3, "utf8");
@@ -372,10 +399,12 @@ async function main() {
     ...(options.has("--required-auth-sdk") ? {
       "chickinfry-client-required-auth": options.get("--required-auth-sdk"),
     } : {}),
+    ...(options.has(browserSdkOption) ? {"chickinfry-client-browser": options.get(browserSdkOption)} : {}),
   });
   const sdk = await import("chickinfry-client-plain");
   const runtime = await import("@chickinfry/chickinfry");
-  const driver = new Driver(sdk, runtime, () => import("chickinfry-client-auth"), credentials);
+  const driver = new Driver(sdk, runtime, () => import("chickinfry-client-auth"), credentials,
+    options.has(browserSdkOption) ? () => import("chickinfry-client-browser") : undefined);
   if (options.has("--required-auth-sdk")) driver.signupSDK = () => import("chickinfry-client-required-auth");
   globalThis[hookKey] = driver.hook;
   observeSockets(driver);
@@ -394,7 +423,7 @@ async function main() {
     const work = driver.command(request.command, request.args).then(result => {
       process.stdout.write(JSON.stringify({id: request.id, result, error: null}) + "\n");
     }, error => {
-      if (["C-11", "C-12"].includes(request.args.caseId) &&
+      if (["C-11", "C-12", alphaFlowCase].includes(request.args.caseId) &&
           (error instanceof runtime.ClientError || error instanceof runtime.OperationError ||
             (error instanceof Error && error.code === "invalid_argument"))) {
         const failure = {kind: "sdk", code: error.code, httpStatus: error.status ?? null, outcomeUnknown: error.outcomeUnknown ?? false, rawTransportDetails: false};
