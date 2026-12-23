@@ -8,7 +8,7 @@ import { normalizeEmail, validateToken, cleanupCandidates, cleanupPage, emailPol
 import { coreVersion } from "./core/version.js";
 import { resolveSignupRateLimit } from "./signup-rate-limit.js";
 import { resolveAbuseLimits } from "./abuse-limits.js";
-import { withTransactionState } from "./transaction.js";
+import {assertHostTransaction, transactionOpeningSql, transactionState, transactionStateSql} from "./transaction.js";
 import { deliverAuthMail, type AuthMailIssuance } from "./private/mail-issuance.js";
 import { OAuthCallbackError, cancelOAuthFlow, completeOAuthWithStore, exchangeOAuthCode, handleOAuthCallback, oauthProviderConfig, pkceChallenge, requireOAuthMigration, startOAuth, type OAuthCallbackResult, type OAuthLinkOrigin, type OAuthProvider, type OAuthStart, type SignupConsent } from "./oauth.js";
 import { hashCode, hashToken as oauthHashToken, randomCode, verifyCode } from "./core/crypto.js";
@@ -55,6 +55,23 @@ export type VendorSessionVerifier = (request: Request) => Promise<VerifiedVendor
 const day = 24 * 60 * 60_000;
 const cleanupLimit = 2;
 const signupHookBudgetMillis = 5_000;
+interface HookBatchStatement {
+  readonly sql: string;
+  readonly parameters?: readonly unknown[];
+}
+type Rows = readonly Record<string, unknown>[];
+type HookBatch = (statements: readonly HookBatchStatement[]) => Promise<readonly Rows[]>;
+/** The handle a signup hook receives: single statements and batches on the open transaction. */
+interface HookLease extends DatabasePort {
+  batch(statements: readonly HookBatchStatement[]): Promise<readonly Rows[]>;
+}
+/** Sets the time limits of the open transaction. One statement, because some hosts answer only one per query. */
+const hookLimitsSql = "select pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)";
+/**
+ * A refused batch frame arrives as database_failed, the code for a failure without a SQLSTATE. Other such
+ * failures share it, so only the opening batch, which only reads, is sent again on it.
+ */
+const refusedBatch = (error: unknown) => typeof error === "object" && error !== null && "code" in error && error.code === "database_failed";
 
 export class Auth {
   private readonly db: RuntimeStore;
@@ -661,25 +678,76 @@ export class Auth {
       if (milliseconds <= 0) throw expire();
       return milliseconds;
     };
-    const limits = () => {
-      const milliseconds = remaining();
-      return port.query(`set local lock_timeout = '${milliseconds}ms'; set local statement_timeout = '${milliseconds}ms'`, []);
+    // A connection with statement batches sends the time limits in one round trip with the statement they
+    // bound. Other connections send the limits before each statement.
+    let connectionBatch: HookBatch | undefined = (port as {batch?: HookBatch}).batch?.bind(port);
+    // A missing result would pass for a statement that ran and returned no rows.
+    const exchange = async (batch: HookBatch, statements: readonly HookBatchStatement[]) => {
+      const results = await batch(statements);
+      if (results.length !== statements.length) throw new Error("The statement batch returned the wrong number of results.");
+      return results;
     };
-    const lease: DatabasePort = {
+    let settings: Record<string, unknown> | undefined;
+    const restore = () => ({sql: hookLimitsSql, parameters: [settings!.lock_timeout, settings!.statement_timeout]});
+    // Reads the transaction state and the current limits. It changes nothing, so a lost answer can be read again.
+    const opening = (async (): Promise<string> => {
+      let rows: Rows | undefined;
+      if (connectionBatch) {
+        try { [rows] = await exchange(connectionBatch, [{sql: transactionOpeningSql}]); }
+        catch (error) {
+          // The request goes on with single statements.
+          if (!refusedBatch(error)) throw error;
+          connectionBatch = undefined;
+        }
+      }
+      rows ??= await port.query(transactionOpeningSql, []);
+      settings = rows[0] as Record<string, unknown>;
+      return transactionState(rows[0]);
+    })();
+    // Every statement of the lease waits for the ones before it, so settings never overtake their statement.
+    const send = <T>(work: () => Promise<T>): Promise<T> => {
+      const result = pending.then(async () => {
+        await opening;
+        remaining();
+        return work();
+      }).catch(error => {
+        if (error && typeof error === "object" && "code" in error && ["57014", "55P03"].includes(String(error.code))) throw expire();
+        throw error;
+      });
+      pending = result.catch(() => {});
+      return result;
+    };
+    // The statement is copied before the check, so the caller cannot change it while it waits.
+    const admit = (sql: string, parameters?: readonly unknown[] | null) => {
+      const statement = {sql, parameters: [...parameters ?? []]};
+      assertHostTransaction(statement.sql, statement.parameters);
+      return statement;
+    };
+    // The limits carry the time left when this statement is sent.
+    const execute = async ({sql, parameters}: ReturnType<typeof admit>): Promise<Rows> => {
+      const milliseconds = String(remaining());
+      const limits = {sql: hookLimitsSql, parameters: [milliseconds, milliseconds]};
+      if (connectionBatch) return (await exchange(connectionBatch, [limits, {sql, parameters}]))[1]!;
+      await port.query(limits.sql, limits.parameters);
+      remaining();
+      return port.query(sql, parameters);
+    };
+    const lease: HookLease = {
       query(sql, parameters) {
-        try { remaining(); } catch (error) { return Promise.reject(error); }
-        // Serialize settings with their statement; queued work must recheck the expired lease.
-        const result = pending.then(async () => {
-          await limits();
-          remaining();
-          try { return await port.query(sql, parameters); }
-          catch (error) {
-            if (error && typeof error === "object" && "code" in error && ["57014", "55P03"].includes(String(error.code))) throw expire();
-            throw error;
-          }
+        let statement: ReturnType<typeof admit>;
+        try { remaining(); statement = admit(sql, parameters); } catch (error) { return Promise.reject(error); }
+        return send(() => execute(statement));
+      },
+      // Each statement gets its own limits, so a batch ends within the same budget as single statements.
+      batch(statements) {
+        let admitted: ReturnType<typeof admit>[];
+        try { remaining(); admitted = statements.map(({sql, parameters}) => admit(sql, parameters)); }
+        catch (error) { return Promise.reject(error); }
+        return send(async () => {
+          const results: Rows[] = [];
+          for (const statement of admitted) results.push(await execute(statement));
+          return results;
         });
-        pending = result.catch(() => {});
-        return result;
       },
       transaction() { throw new Error("Nested transactions are not supported."); },
     };
@@ -688,17 +756,23 @@ export class Auth {
     try {
       await Promise.race([
         new Promise<never>((_, reject) => { timer = setTimeout(() => reject(expire()), signupHookBudgetMillis); }),
-        withTransactionState(port, async () => {
-          const [settings] = await port.query("select pg_catalog.current_setting('lock_timeout') as lock_timeout, pg_catalog.current_setting('statement_timeout') as statement_timeout", []);
-          await limits();
+        (async () => {
+          const before = await opening;
           remaining();
           rejection = signupRejection(await call(lease));
           await pending;
           remaining();
           active = false;
-          await port.query("select pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)",
-            [settings.lock_timeout, settings.statement_timeout]);
-        }),
+          if (!connectionBatch) {
+            const saved = restore();
+            await port.query(saved.sql, saved.parameters);
+            if (before !== transactionState((await port.query(transactionStateSql, []))[0])) throw new Error("Transaction state changed during borrowed work.");
+            return;
+          }
+          // The closing batch restores the limits and reads the state again.
+          const [, state] = await exchange(connectionBatch, [restore(), {sql: transactionStateSql}]);
+          if (before !== transactionState(state![0])) throw new Error("Transaction state changed during borrowed work.");
+        })(),
       ]);
     } catch {
       if (!timedOut) {

@@ -9,18 +9,36 @@ const failed = work => assert.rejects(work, error => error instanceof AuthError
   && error.code === "user_creation_failed" && error.status === 500);
 const expired = work => assert.rejects(work, {message: "The transaction is no longer active."});
 const user = {email: "private-signup@example.test"};
+const limitsSql = "select pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)";
+// Some hosts cannot pass on the answer to several statements sent in one query, so the fake ports fail it too.
+const single = sql => { if (/;\s*\S/.test(sql)) throw new Error("Invalid database response."); };
+// Names a sent statement: the frame's own reads and settings, or the hook's SQL.
+const kind = ({sql}) => sql === limitsSql ? "limits" : sql.includes(" as lock_timeout") ? "opening"
+  : sql.includes(" as transaction_state") ? "state" : sql;
 
-function fixture(t, creating, query = async () => [], attempting) {
+// 'batched' gives the port a statement batch method. 'calls' holds one entry per round trip.
+function fixture(t, creating, query = async () => [], attempting, batched = false) {
   const calls = [], logs = [];
   t.mock.method(console, "error", message => logs.push(JSON.parse(message)));
+  const run = async (sql, parameters) => {
+    if (sql.includes(" as lock_timeout")) return [{transaction_state: "stable", lock_timeout: "7s", statement_timeout: "9s"}];
+    if (sql.includes(" as transaction_state")) return [{transaction_state: "stable"}];
+    if (sql.startsWith("select pg_catalog.current_setting")) return [{lock_timeout: "7s", statement_timeout: "9s"}];
+    return query(sql, parameters);
+  };
   const port = {
     async query(sql, parameters) {
       calls.push({sql, parameters});
-      if (sql.includes(" as transaction_state")) return [{transaction_state: "stable"}];
-      if (sql.startsWith("select pg_catalog.current_setting")) return [{lock_timeout: "7s", statement_timeout: "9s"}];
-      return query(sql, parameters);
+      single(sql);
+      return run(sql, parameters);
     },
     transaction() { throw new Error("Unexpected transaction."); },
+  };
+  if (batched) port.batch = async statements => {
+    calls.push({batch: statements.map(statement => ({...statement}))});
+    const results = [];
+    for (const {sql, parameters = []} of statements) { single(sql); results.push(await run(sql, parameters)); }
+    return results;
   };
   const auth = new Auth(port, [], Date.now, {creating, signupAttempting: attempting});
   return {run: () => auth.creating(port, user), attempt: id => auth.signupAttempting(port, id), calls, logs};
@@ -64,13 +82,253 @@ test("successful signup hook restores existing limits and closes its handle", as
     await tx.query("hook write", []);
   });
   await run();
-  assert.ok(calls.some(call => call.sql.includes("'1000ms'")));
-  assert.ok(calls.at(-1).sql.includes(" as transaction_state"));
-  assert.deepEqual(calls.at(-2), {
-    sql: "select pg_catalog.set_config('lock_timeout', $1, true), pg_catalog.set_config('statement_timeout', $2, true)", parameters: ["7s", "9s"],
-  });
+  assert.deepEqual(calls.map(kind), ["opening", "limits", "hook write", "limits", "state"]);
+  assert.deepEqual(calls[1].parameters, ["1000", "1000"]);
+  assert.deepEqual(calls[3].parameters, ["7s", "9s"]);
   await expired(lease.query("late", []));
   assert.deepEqual(logs, []);
+});
+
+test("a hook statement waits once with statement batches and twice without them", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  const writes = ["one", "two", "three", "four"];
+  const hook = async tx => { for (const write of writes) { clock += 250; await tx.query(write, []); } };
+  for (const batched of [true, false]) {
+    clock = 0;
+    const {run, calls, logs} = fixture(t, hook, async () => [{value: 1}], undefined, batched);
+    await run();
+    assert.deepEqual(logs, []);
+    // Four hook statements: six round trips with batches and eleven without them.
+    assert.equal(calls.length, batched ? 6 : 11);
+    // Each hook statement follows its own limits. The opening only reads.
+    const statements = calls.flatMap(call => call.batch ?? [call]);
+    assert.deepEqual(statements.map(kind), ["opening", ...writes.flatMap(write => ["limits", write]), "limits", "state"]);
+    // The limits carry the time left at that statement, and the restore carries the saved limits.
+    assert.deepEqual(statements.filter(statement => statement.sql === limitsSql).map(statement => statement.parameters),
+      [...["4750", "4500", "4250", "4000"].map(left => [left, left]), ["7s", "9s"]]);
+    if (batched) {
+      assert.deepEqual(calls.map(call => call.batch.map(kind)),
+        [["opening"], ...writes.map(write => ["limits", write]), ["limits", "state"]]);
+    }
+  }
+});
+
+test("a timed-out statement inside a batch fails signup with the timeout record", async t => {
+  const {run, logs, calls} = fixture(t, async tx => { await tx.query("blocked", []).catch(() => {}); },
+    async sql => { if (sql === "blocked") throw Object.assign(new Error("Private query details"), {code: "57014"}); return []; }, undefined, true);
+  await failed(run());
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].cause, "signup_hook_timeout");
+  assert.equal(calls.filter(call => call.batch?.some(statement => statement.sql === "blocked")).length, 1);
+});
+
+test("a hook batch sends each statement behind the time left for it", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  for (const batched of [true, false]) {
+    clock = 0;
+    let lease, rows;
+    const {run, calls, logs} = fixture(t, async tx => {
+      lease = tx;
+      assert.deepEqual(await tx.batch([]), []);
+      clock = 250;
+      rows = await tx.batch([{sql: "first", parameters: [1]}, {sql: "second"}]);
+    }, async sql => { if (sql === "first") clock = 1_250; return [{sql}]; }, undefined, batched);
+    await run();
+    assert.deepEqual(rows, [[{sql: "first"}], [{sql: "second"}]]);
+    assert.deepEqual(logs, []);
+    const statements = calls.flatMap(call => call.batch ?? [call]);
+    assert.deepEqual(statements.map(kind), ["opening", "limits", "first", "limits", "second", "limits", "state"]);
+    assert.deepEqual([statements[1].parameters, statements[3].parameters], [["4750", "4750"], ["3750", "3750"]]);
+    assert.deepEqual(statements[2].parameters, [1]);
+    assert.equal(calls.length, batched ? 4 : 7);
+    await expired(lease.batch([{sql: "late"}]));
+    await expired(lease.batch([]));
+  }
+});
+
+test("a hook batch stops at the budget instead of giving each statement the whole of it", async t => {
+  let clock = 0;
+  t.mock.method(performance, "now", () => clock);
+  for (const batched of [true, false]) {
+    clock = 0;
+    const {run, calls, logs} = fixture(t, async tx => {
+      await tx.batch(["one", "two", "three", "four"].map(sql => ({sql})));
+    }, async (sql, parameters) => { if (sql !== limitsSql) clock += 2_000; return []; }, undefined, batched);
+    await failed(run());
+    const statements = calls.flatMap(call => call.batch ?? [call]);
+    assert.deepEqual(statements.filter(statement => statement.sql === limitsSql).map(statement => statement.parameters[0]),
+      ["5000", "3000", "1000"]);
+    assert.equal(statements.some(statement => statement.sql === "four"), false);
+    assert.equal(logs.length, 1);
+    assert.equal(logs[0].cause, "signup_hook_timeout");
+  }
+});
+
+test("a statement batch that answers with the wrong number of results fails signup", async t => {
+  t.mock.method(console, "error", () => {});
+  for (const short of ["opening", "write", "state"]) {
+    let hookFailure;
+    const sent = [];
+    const port = {
+      async query() { throw new Error("Unexpected query."); },
+      async batch(statements) {
+        sent.push(...statements.map(kind));
+        const results = statements.map(statement => kind(statement) === "limits" ? [] : [{transaction_state: "stable"}]);
+        return statements.some(statement => kind(statement) === short) ? results.slice(1) : results;
+      },
+      transaction() { throw new Error("Unexpected transaction."); },
+    };
+    const auth = new Auth(port, [], Date.now, {creating: async tx => {
+      await tx.query("write", []).catch(error => { hookFailure = error; throw error; });
+    }});
+    await failed(auth.creating(port, user));
+    if (short === "write") assert.equal(hookFailure.message, "The statement batch returned the wrong number of results.");
+    assert.equal(sent.filter(name => name === "write").length, short === "opening" ? 0 : 1);
+  }
+});
+
+test("a signup hook cannot send transaction statements", async t => {
+  const refused = {message: "Transaction control belongs to the host."};
+  for (const batched of [true, false]) {
+    const {run, calls, logs} = fixture(t, async tx => {
+      for (const sql of ["commit", " /* end */ Rollback", "select 1; commit", "set transaction read only",
+        "select pg_catalog.set_config('transaction_isolation', 'serializable', true)"]) {
+        await assert.rejects(tx.query(sql, []), refused);
+        // Nothing of a refused batch is sent, not even the statements before the refused one.
+        await assert.rejects(tx.batch([{sql: "before"}, {sql}]), refused);
+      }
+      await assert.rejects(tx.query("select pg_catalog.set_config($1, 'on', true)", ["transaction_read_only"]), refused);
+      // The check covers what is sent: a later change to the caller's array does not reach the database.
+      const statements = [{sql: "kept", parameters: ["a"]}];
+      const sending = tx.batch(statements);
+      statements[0].sql = "commit";
+      statements[0].parameters[0] = "b";
+      await sending;
+    }, undefined, undefined, batched);
+    await run();
+    const statements = calls.flatMap(call => call.batch ?? [call]);
+    assert.deepEqual(statements.map(kind), ["opening", "limits", "kept", "limits", "state"]);
+    assert.deepEqual(statements[2].parameters, ["a"]);
+    assert.deepEqual(logs, []);
+  }
+});
+
+test("a timed-out statement inside a hook batch fails signup with the timeout record", async t => {
+  const {run, logs} = fixture(t, async tx => {
+    await tx.batch([{sql: "write"}, {sql: "blocked"}]).catch(() => {});
+  }, async sql => { if (sql === "blocked") throw Object.assign(new Error("Private query details"), {code: "55P03"}); return []; }, undefined, true);
+  await failed(run());
+  assert.equal(logs.length, 1);
+  assert.equal(logs[0].cause, "signup_hook_timeout");
+});
+
+test("a host that refuses batch frames gets single statements, also for a hook batch", async t => {
+  const calls = [], logs = [];
+  t.mock.method(console, "error", message => logs.push(JSON.parse(message)));
+  const port = {
+    async query(sql, parameters) {
+      calls.push({sql, parameters});
+      single(sql);
+      if (sql.includes(" as lock_timeout")) return [{transaction_state: "stable", lock_timeout: "7s", statement_timeout: "9s"}];
+      if (sql.includes(" as transaction_state")) return [{transaction_state: "stable"}];
+      return [{value: sql}];
+    },
+    // The host answers invalid_host_call before any statement runs; the port reports it as database_failed.
+    async batch() { calls.push({sql: "batch"}); throw Object.assign(new Error("Database operation failed."), {code: "database_failed"}); },
+    transaction() { throw new Error("Unexpected transaction."); },
+  };
+  let rows, batched;
+  const auth = new Auth(port, [], Date.now, {creating: async tx => {
+    rows = await tx.query("write", []);
+    batched = await tx.batch([{sql: "batched write"}]);
+  }});
+  await auth.creating(port, user);
+  assert.deepEqual(rows, [{value: "write"}]);
+  assert.deepEqual(batched, [[{value: "batched write"}]]);
+  // The refused opening is the only batch call; the request then takes the single-statement path.
+  assert.deepEqual(calls.map(kind), ["batch", "opening", "limits", "write", "limits", "batched write", "limits", "state"]);
+  assert.deepEqual(logs, []);
+});
+
+test("an opening batch that fails inside the database still fails signup", async t => {
+  t.mock.method(console, "error", () => {});
+  const calls = [];
+  const port = {
+    async query(sql) { calls.push(sql); return []; },
+    // A statement of the opening batch failed, so the reads are not sent again.
+    async batch(statements) { calls.push("batch"); throw Object.assign(new Error("Private query details"), {code: "40001"}); },
+    transaction() { throw new Error("Unexpected transaction."); },
+  };
+  const auth = new Auth(port, [], Date.now, {creating: async tx => { await tx.query("write", []); }});
+  await failed(auth.creating(port, user));
+  assert.deepEqual(calls, ["batch"]);
+});
+
+test("a write that fails in a batch is never sent again", async t => {
+  t.mock.method(console, "error", () => {});
+  // database_failed is also how a refused frame arrives, so it is the code that could trigger a resend.
+  const hooks = [
+    tx => tx.query("write", []),
+    tx => tx.batch([{sql: "write"}]),
+  ];
+  for (const hook of hooks) {
+    const sent = [], unbatched = [];
+    const port = {
+      async query(sql) { unbatched.push(sql); return []; },
+      async batch(statements) {
+        sent.push(...statements.map(statement => statement.sql));
+        if (statements.some(statement => statement.sql === "write")) throw Object.assign(new Error("Database operation failed."), {code: "database_failed"});
+        return statements.map(statement => statement.sql.includes(" as transaction_state") ? [{transaction_state: "stable", lock_timeout: "7s", statement_timeout: "9s"}] : []);
+      },
+      transaction() { throw new Error("Unexpected transaction."); },
+    };
+    let failure;
+    // The hook swallows the error, so the frame goes on to restore the limits.
+    const auth = new Auth(port, [], Date.now, {creating: async tx => { await hook(tx).catch(error => { failure = error; }); }});
+    await auth.creating(port, user);
+    assert.equal(failure.code, "database_failed");
+    assert.equal(sent.filter(sql => sql === "write").length, 1);
+    // Later frames still go out as batches: nothing was sent through single statements.
+    assert.deepEqual(unbatched, []);
+  }
+});
+
+test("a queued hook batch is not sent after the budget is gone", async t => {
+  t.mock.method(console, "error", () => {});
+  let clock = 0, queued;
+  t.mock.method(performance, "now", () => clock);
+  const {run, calls} = fixture(t, async tx => {
+    const first = tx.query("slow", []);
+    queued = tx.batch([{sql: "late write"}]);
+    queued.catch(() => {});
+    await first;
+  }, async sql => { if (sql === "slow") clock = 5000; return []; }, undefined, true);
+  await failed(run());
+  await assert.rejects(queued);
+  assert.equal(calls.filter(call => call.batch?.some(statement => statement.sql === "late write")).length, 0);
+});
+
+test("a changed transaction state after a batched hook fails signup", async t => {
+  t.mock.method(console, "error", () => {});
+  let reads = 0;
+  const port = {
+    async query() { throw new Error("Unexpected query."); },
+    transaction() { throw new Error("Unexpected transaction."); },
+    async batch(statements) {
+      // The transaction the hook borrowed ends before the closing batch reads its state.
+      if (statements.some(statement => statement.sql.includes(" as transaction_state")) && ++reads > 1) {
+        return statements.map(statement => statement.sql.includes(" as transaction_state") ? [{transaction_state: "moved"}] : []);
+      }
+      return statements.map(statement => statement.sql.includes(" as transaction_state") ? [{transaction_state: "stable"}]
+        : []);
+    },
+  };
+  let lease;
+  const auth = new Auth(port, [], Date.now, {creating: async tx => { lease = tx; await tx.query("write", []); }});
+  await failed(auth.creating(port, user));
+  await expired(lease.query("late", []));
 });
 
 test("only an explicit valid hook rejection exposes a public message", async t => {
@@ -216,6 +474,56 @@ test("signup hook deadlines isolate PostgreSQL transactions and reused connectio
       assert.equal((await normal.session(result.accessToken)).id, result.userId);
     }
   });
+
+  // A host in front of the adapter. It answers one statement per query, and takes, refuses or lacks statement batches.
+  const hosted = (base, batches) => {
+    const one = query => async (sql, parameters) => {
+      // The adapter has no rows to return for several statements in one query.
+      const rows = await query(sql, parameters);
+      if (rows === undefined) throw new Error("Invalid database response.");
+      return rows;
+    };
+    const wrap = lease => ({...lease, query: one(lease.query), ...(batches === "lacks" ? {} : {async batch(statements) {
+      if (batches === "refuses") throw Object.assign(new Error("Database operation failed."), {code: "database_failed"});
+      const results = [];
+      for (const {sql, parameters = []} of statements) results.push(await one(lease.query)(sql, parameters));
+      return results;
+    }})});
+    return {...wrap(base), transaction: work => base.transaction(tx => work(wrap(tx)))};
+  };
+
+  for (const batches of ["takes", "refuses", "lacks"]) {
+    await t.test(`hook statements and batches commit through a host that ${batches} statement batches`, async () => {
+      const first = randomUUID(), second = randomUUID();
+      const runtime = new Auth(hosted(port, batches), [provider], Date.now, {async creating(tx) {
+        await tx.query(`insert into "${table}" values ($1)`, [first]);
+        const [, rows] = await tx.batch([{sql: `insert into "${table}" values ($1)`, parameters: [second]},
+          {sql: `select id from "${table}" where id = $1`, parameters: [second]}]);
+        assert.deepEqual(rows, [{id: second}]);
+      }});
+      const result = await signup(runtime);
+      assert.equal((await normal.session(result.accessToken)).id, result.userId);
+      assert.equal((await port.query(`select id from "${table}" where id in ($1, $2)`, [first, second])).length, 2);
+    });
+
+    await t.test(`slow hook batch ends at the budget and frees the signup row through a host that ${batches} statement batches`, async () => {
+      const email = `${randomUUID()}@example.test`, entered = Promise.withResolvers();
+      const runtime = new Auth(hosted(port, batches), [provider], Date.now, {async creating(tx) {
+        entered.resolve();
+        await tx.batch(Array.from({length: 4}, () => ({sql: "select pg_sleep(4)"})));
+      }});
+      const started = performance.now();
+      const rejection = failed(runtime.signup(email, randomUUID())).then(() => performance.now() - started);
+      await entered.promise;
+      // The same email waits on the unique index for as long as the failed signup holds its row.
+      const rival = parallel.signup(email, randomUUID()).then(result => ({result, elapsed: performance.now() - started}));
+      const [elapsed, waited] = await Promise.all([rejection, rival]);
+      t.diagnostic(`host that ${batches} batches: failed after ${Math.round(elapsed)}ms, row free after ${Math.round(waited.elapsed)}ms`);
+      assert.ok(elapsed >= 4_500 && elapsed < 6_500, String(elapsed));
+      assert.ok(waited.elapsed >= 4_500 && waited.elapsed < 6_500, String(waited.elapsed));
+      assert.equal((await normal.session(waited.result.accessToken)).id, waited.result.userId);
+    });
+  }
 });
 
 test("signup attempt hook runs on the transaction lease with the signup hook budget", async t => {
