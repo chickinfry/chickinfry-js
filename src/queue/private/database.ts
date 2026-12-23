@@ -187,6 +187,7 @@ export interface Database {
    * fails the batch while the other statements still run. The statements before the
    * failure stay committed, but the batch throws and does not return their rows. Call it
    * on the database that `transaction` passes to cancel every statement when one of them fails.
+   * A cancelled batch outside a transaction may already have stored its later statements.
    */
   batch(statements: readonly DatabaseStatement[]): Promise<readonly (readonly Record<string, unknown>[])[]>;
 }

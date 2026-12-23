@@ -86,11 +86,11 @@
     },
     {
       "path": "src/auth/private/database-mfa.ts",
-      "sha256": "b5d289a12d0bed82e069ebb25809f731ace985495aa391abcbad2ca2bcf46b03"
+      "sha256": "d74216be9388bc8fcbd8e701906845084f28c46180963947e31bbf7d12663563"
     },
     {
       "path": "src/auth/private/database.ts",
-      "sha256": "02b09cd88f974a57560663fc051b34b580bf2872c15b57a540fc7d188746c50c"
+      "sha256": "dbe66e994b29d0ab4940851e794ec9591dac9385335fa7f97777543d78d4afe6"
     },
     {
       "path": "src/auth/private/mail-issuance.ts",
