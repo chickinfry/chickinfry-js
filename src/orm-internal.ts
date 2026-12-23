@@ -8,10 +8,21 @@ type StringKey<Row> = Extract<keyof Row, string>;
 type FilterInput<Row extends object> = Filter | ((columns: TableDefinition<Row>["columns"]) => Filter);
 type OrderInput<Row extends object> = Order | readonly Order[] | ((columns: TableDefinition<Row>["columns"]) => Order | readonly Order[]);
 
-/** Requires rows with a non-null partition key to have no earlier matching sibling in that partition. */
+/** A column to order a partition by. Rows with a null there come after every other row. */
+export interface PartitionOrder<Row extends object> {
+  readonly column: StringKey<Row>;
+  readonly direction: "asc" | "desc";
+}
+
+/**
+ * Requires rows with a non-null partition key to be the earliest matching row of that partition.
+ * A row matches when it passes `siblingWhere`; the earliest one is the first in `partitionOrder`.
+ * Rows tied on every order column are all partition heads. A column given by name sorts ascending
+ * and must be declared NOT NULL; a nullable column needs a {@link PartitionOrder}.
+ */
 export interface PartitionHeadCondition<Row extends object> {
   readonly partitionKey: StringKey<Row>;
-  readonly partitionOrder: readonly StringKey<Row>[];
+  readonly partitionOrder: readonly (StringKey<Row> | PartitionOrder<Row>)[];
   readonly siblingWhere?: FilterInput<Row> | undefined;
 }
 
@@ -43,7 +54,10 @@ export function insertIfAbsent<Row extends object, Insert extends object, Update
   return repository[insertIfAbsentKey](row);
 }
 
-/** Returns the first row matching the filter that is unpartitioned or the earliest row of its partition. */
+/**
+ * Returns the first row matching the filter that is unpartitioned or the earliest row of its
+ * partition. The table must have a single-column primary key.
+ */
 export function findFirstPartitionHead<Row extends object, Insert extends object, Update extends object, Key extends object>(
   repository: Repository<Row, Insert, Update, Key>,
   options: FindFirstPartitionHeadOptions<Row>,

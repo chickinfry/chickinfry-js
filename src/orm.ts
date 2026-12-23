@@ -71,6 +71,16 @@ export interface Order {
   readonly direction: "asc" | "desc";
 }
 
+/** An {@link Order} whose column belongs to the table it is used with. */
+interface ResolvedOrder {
+  readonly column: AnyColumn;
+  readonly direction: "asc" | "desc";
+}
+
+/** The output names of the derived tables a partition-head lookup selects from. */
+const headRank = "head_rank";
+const sortColumn = (index: number) => quoteIdentifier(`sort_${index}`, "column");
+
 export class GeneratedColumn<Value> implements AnyColumn {
   constructor(
     readonly propertyName: string,
@@ -420,10 +430,11 @@ export class Repository<
       throw new Error("Partition head condition must be an object.");
     }
     const parameters: unknown[] = [];
-    const orderBy = this.compileOrderBy(options.orderBy, "m");
-    if (orderBy === "") throw new Error("Partition head lookup requires an order.");
-    const where = this.compilePredicate(options.where, options.head, parameters, "m");
-    const sql = `select ${this.selectList("m")} from ${this.relation} m${where} order by ${orderBy} limit 1`;
+    const order = this.resolveOrder(options.orderBy);
+    if (order.length === 0) throw new Error("Partition head lookup requires an order.");
+    const first = this.compileHeadFirst(options.where, options.head, order, parameters);
+    const sql = `select ${this.selectList("m")} from ${this.relation} m where ${this.primaryKeyIs(first)}` +
+      ` order by ${this.formatOrder(order, "m")} limit 1`;
     return this.mapRows(await this.database.query(sql, parameters))[0];
   }
 
@@ -446,10 +457,15 @@ export class Repository<
         throw new Error(`Unknown first-value column: ${String(query.column)}`);
       }
       const column = this.table.columns[query.column];
-      const orderBy = this.compileOrderBy(query.orderBy, "m");
-      if (orderBy === "") throw new Error("First-value lookup requires an order.");
-      const where = this.compilePredicate(query.where, query.head, parameters, "m");
-      projections.push(`(select ${columnReference(column.databaseName, "m")} from ${this.relation} m${where} order by ${orderBy} limit 1) as ${quotedAlias}`);
+      const order = this.resolveOrder(query.orderBy);
+      if (order.length === 0) throw new Error("First-value lookup requires an order.");
+      let source: string;
+      if (query.head === undefined) {
+        source = this.compileWhere(query.where, parameters, "m");
+      } else {
+        source = ` where ${this.primaryKeyIs(this.compileHeadFirst(query.where, query.head, order, parameters))}`;
+      }
+      projections.push(`(select ${columnReference(column.databaseName, "m")} from ${this.relation} m${source} order by ${this.formatOrder(order, "m")} limit 1) as ${quotedAlias}`);
       columns.push({ alias, column });
     }
     const sql = `select ${projections.join(", ")}`;
@@ -637,42 +653,114 @@ export class Repository<
   }
 
   private compileOrderBy(orderInput: FindManyOptions<Row>["orderBy"], alias?: string): string {
+    const order = this.resolveOrder(orderInput);
+    return order.length === 0 ? "" : this.formatOrder(order, alias);
+  }
+
+  // Resolves an order input to validated columns and directions, outermost sort first.
+  private resolveOrder(orderInput: FindManyOptions<Row>["orderBy"]): ResolvedOrder[] {
     const requestedOrder = typeof orderInput === "function" ? orderInput(this.table.columns) : orderInput;
     if (orderInput !== undefined && requestedOrder === undefined) throw new Error("Order callback must return a declared order.");
     const orderBy = requestedOrder === undefined ? [] : Array.isArray(requestedOrder) ? requestedOrder : [requestedOrder];
-    if (orderBy.length === 0) return "";
     return orderBy.map(({ column, direction }) => {
       const validatedColumn = validateTableColumn(column, this.table);
       if (direction !== "asc" && direction !== "desc") {
         throw new Error(`Unsupported sort direction: ${String(direction)}`);
       }
-      return `${columnReference(validatedColumn.databaseName, alias)} ${direction}`;
-    }).join(", ");
+      return { column: validatedColumn, direction };
+    });
   }
 
-  private compilePredicate(
+  private formatOrder(order: readonly ResolvedOrder[], alias?: string): string {
+    return order.map(({ column, direction }) => `${columnReference(column.databaseName, alias)} ${direction}`).join(", ");
+  }
+
+  // The WHERE clause of a filter, or an empty string without a filter.
+  private compileWhere(
     where: FindManyOptions<Row>["where"],
-    head: PartitionHeadCondition<Row> | undefined,
     parameters: unknown[],
-    alias: string,
+    alias?: string,
   ): string {
-    const clauses: string[] = [];
     if (where !== undefined) {
       const resolved = typeof where === "function" ? where(this.table.columns) : where;
-      clauses.push(`(${compileFilter(resolved as Filter, this.table, parameters, new Set(), alias)})`);
+      return ` where (${compileFilter(resolved as Filter, this.table, parameters, new Set(), alias)})`;
     }
-    if (head !== undefined) {
-      clauses.push(this.compilePartitionHead(head, parameters, alias, "e"));
-    }
-    return clauses.length === 0 ? "" : ` where ${clauses.join(" and ")}`;
+    return "";
   }
 
-  private compilePartitionHead(
+  // An uncorrelated subquery that selects the primary key of the first row, in the given order, that
+  // has no partition key or is the earliest matching row of its partition.
+  //
+  // The partition heads come from one pass over the matching rows: a window function ranks the rows
+  // of each partition, and the heads are the rows of rank one. The subquery is not correlated with
+  // the statement around it, so a database evaluates it once whatever plan it picks. A join to the
+  // heads instead lets the planner rerun that pass for every examined row, and the search for an
+  // earlier sibling per examined row that this replaces lets it rescan the relation for every row
+  // once a partition holds many rows, the table has no statistics, or many partitions are blocked.
+  private compileHeadFirst(
+    where: FindManyOptions<Row>["where"],
     head: PartitionHeadCondition<Row>,
+    order: readonly ResolvedOrder[],
     parameters: unknown[],
-    outerAlias: string,
-    innerAlias: string,
   ): string {
+    const primaryKey = this.singlePrimaryKey();
+    const { key, partitionOrder } = this.partitionColumns(head);
+    const siblingFilter = typeof head.siblingWhere === "function"
+      ? head.siblingWhere(this.table.columns)
+      : head.siblingWhere;
+    const siblingClause = head.siblingWhere !== undefined
+      ? ` and (${compileFilter(siblingFilter as Filter, this.table, parameters, new Set(), "e")})`
+      : "";
+    const resolved = typeof where === "function" ? where(this.table.columns) : where;
+    // Without an alias the filter reads the one relation of either branch. The same text serves both,
+    // so each of its parameters is bound once and referenced twice.
+    const filter = resolved === undefined ? "" : ` and (${compileFilter(resolved as Filter, this.table, parameters)})`;
+    // The pass ranks narrow rows: it reads only the columns the head test, the filter and the order need.
+    const needed = new Set<StringKey<Row>>([primaryKey, head.partitionKey, ...partitionOrder.map((step) => step.name)]);
+    for (const column of [...(resolved === undefined ? [] : filterColumns(resolved)), ...order.map((step) => step.column)]) {
+      const keyOfColumn = this.table.columnOrder.find((name) => this.table.columns[name] === column);
+      if (keyOfColumn !== undefined) needed.add(keyOfColumn);
+    }
+    const pass = this.table.columnOrder.filter((name) => needed.has(name))
+      .map((name) => columnReference(this.table.columns[name].databaseName, "e"));
+    pass.push(`rank() over (partition by ${columnReference(key.databaseName, "e")}` +
+      ` order by ${partitionOrder.map((step) => `${columnReference(this.table.columns[step.name].databaseName, "e")} ${step.sort}`).join(", ")}) as ${quoteIdentifier(headRank, "column")}`);
+    const keyColumn = this.table.columns[primaryKey].databaseName;
+    // A UNION orders by its output columns, so each order column gets an output name of its own.
+    const outputs = [keyColumn, ...order.map((step) => step.column.databaseName)]
+      .map((name, index) => `${columnReference(name, "m")} as ${index === 0 ? quoteIdentifier(name, "column") : sortColumn(index - 1)}`)
+      .join(", ");
+    const sorted = order.map((step, index) => `${sortColumn(index)} ${step.direction}`).join(", ");
+    // Each branch stops at its first row, so the rows without a partition key come from an index in the
+    // requested order instead of a sort of every matching row.
+    const carried = [quoteIdentifier(keyColumn, "column"), ...order.map((_, index) => sortColumn(index))].join(", ");
+    const firstOf = (source: string, alias: string) =>
+      `select ${carried} from (select ${outputs} from ${source} order by ${sorted}) ${alias}`;
+    const branches = [
+      firstOf(`(select ${pass.join(", ")} from ${this.relation} e` +
+        ` where ${columnReference(key.databaseName, "e")} is not null${siblingClause}) m` +
+        ` where ${columnReference(headRank, "m")} = 1${filter}`, "heads"),
+      firstOf(`${this.relation} m where ${columnReference(key.databaseName, "m")} is null${filter}`, "unkeyed"),
+    ];
+    return `select ${quoteIdentifier(keyColumn, "column")} from (${branches.join(" union all ")} order by ${sorted} limit 1) first`;
+  }
+
+  // The comparison of the primary key column with a subquery that selects it.
+  private primaryKeyIs(subquery: string): string {
+    return `${columnReference(this.table.columns[this.singlePrimaryKey()].databaseName, "m")} = (${subquery})`;
+  }
+
+  // The one primary key column a partition head lookup selects by.
+  private singlePrimaryKey(): StringKey<Row> {
+    const [primaryKey, ...furtherKeys] = this.table.primaryKey;
+    if (primaryKey === undefined || furtherKeys.length > 0) {
+      throw new Error("A partition head lookup requires a single-column primary key.");
+    }
+    return primaryKey;
+  }
+
+  // Validates a partition head condition and returns its key and order columns.
+  private partitionColumns(head: PartitionHeadCondition<Row>): { key: AnyColumn; partitionOrder: { name: StringKey<Row>; sort: string }[] } {
     if (typeof head !== "object" || head === null || Array.isArray(head)) {
       throw new Error("Partition head condition must be an object.");
     }
@@ -682,21 +770,18 @@ export class Repository<
     if (!Array.isArray(head.partitionOrder) || head.partitionOrder.length === 0) {
       throw new Error("Partition head requires at least one partition order column.");
     }
-    checkColumnList(head.partitionOrder, this.table.columns, "partition order", false);
-    const keyName = this.table.columns[head.partitionKey].databaseName;
-    const outerKey = columnReference(keyName, outerAlias);
-    const innerKey = columnReference(keyName, innerAlias);
-    const siblingFilter = typeof head.siblingWhere === "function"
-      ? head.siblingWhere(this.table.columns)
-      : head.siblingWhere;
-    const siblingClause = head.siblingWhere !== undefined
-      ? ` and (${compileFilter(siblingFilter as Filter, this.table, parameters, new Set(), innerAlias)})`
-      : "";
-    const orderNames = head.partitionOrder.map((key: StringKey<Row>) => this.table.columns[key].databaseName);
-    const earlier = orderNames.length === 1
-      ? `${columnReference(orderNames[0]!, innerAlias)} < ${columnReference(orderNames[0]!, outerAlias)}`
-      : `(${orderNames.map((name) => columnReference(name, innerAlias)).join(", ")}) < (${orderNames.map((name) => columnReference(name, outerAlias)).join(", ")})`;
-    return `(${outerKey} is null or not exists (select 1 from ${this.relation} ${innerAlias} where ${innerKey} = ${outerKey}${siblingClause} and ${earlier}))`;
+    const partitionOrder = head.partitionOrder.map((step) => {
+      if (typeof step === "string") return { name: step, sort: "asc" };
+      if (step?.direction !== "asc" && step?.direction !== "desc") {
+        throw new Error(`Unsupported sort direction: ${String(step?.direction)}`);
+      }
+      return { name: step.column, sort: `${step.direction} nulls last` };
+    });
+    checkColumnList(partitionOrder.map((step) => step.name), this.table.columns, "partition order", false);
+    return {
+      key: this.table.columns[head.partitionKey],
+      partitionOrder,
+    };
   }
 
   private mapRows(rows: readonly Record<string, unknown>[]): Row[] {
@@ -797,6 +882,26 @@ function compileFilter(
   } finally {
     ancestors.delete(filter);
   }
+}
+
+/** The columns a validated filter reads, each once. */
+function filterColumns(filter: Filter): AnyColumn[] {
+  const columns: AnyColumn[] = [];
+  const visit = (node: Filter): void => {
+    switch (node.kind) {
+      case "and":
+      case "or":
+        for (const child of node.filters) visit(child);
+        return;
+      case "not":
+        visit(node.filter);
+        return;
+      default:
+        if (!columns.includes(node.column)) columns.push(node.column);
+    }
+  };
+  visit(filter);
+  return columns;
 }
 
 function columnReference(databaseName: string, alias?: string): string {

@@ -145,17 +145,30 @@ const headRow = await findFirstPartitionHead(strictRepo, {
   orderBy: c => [c.quantity.asc(), c.id.asc()],
 });
 assert.deepEqual(headRow, {id: "one", quantity: 2, note: "acct"});
+// One uncorrelated subquery ranks the matching rows of every partition and selects the first row in the order.
 assert.equal(
   sql,
-  'select m."id", m."quantity", m."note" from "public"."items" m where (m."quantity" <= $1) and (m."note" is null or not exists (select 1 from "public"."items" e where e."note" = m."note" and (e."quantity" > $2) and (e."quantity", e."id") < (m."quantity", m."id"))) order by m."quantity" asc, m."id" asc limit 1',
+  'select m."id", m."quantity", m."note" from "public"."items" m where m."id" = (select "id" from (select "id", "sort_0", "sort_1" from (select m."id" as "id", m."quantity" as "sort_0", m."id" as "sort_1" from (select e."id", e."quantity", e."note", rank() over (partition by e."note" order by e."quantity" asc, e."id" asc) as "head_rank" from "public"."items" e where e."note" is not null and (e."quantity" > $1)) m where m."head_rank" = 1 and ("quantity" <= $2) order by "sort_0" asc, "sort_1" asc) heads union all select "id", "sort_0", "sort_1" from (select m."id" as "id", m."quantity" as "sort_0", m."id" as "sort_1" from "public"."items" m where m."note" is null and ("quantity" <= $2) order by "sort_0" asc, "sort_1" asc) unkeyed order by "sort_0" asc, "sort_1" asc limit 1) first) order by m."quantity" asc, m."id" asc limit 1',
 );
-assert.deepEqual(parameters, [5, 0]);
+assert.deepEqual(parameters, [0, 5]);
 rows = [];
 assert.equal(await findFirstPartitionHead(strictRepo, {
   head: {partitionKey: "note", partitionOrder: ["id"]},
   orderBy: c => c.id.asc(),
 }), undefined);
-assert.match(sql, /e\."id" < m\."id"\)\) order by m\."id" asc limit 1$/);
+assert.equal(
+  sql,
+  'select m."id", m."quantity", m."note" from "public"."items" m where m."id" = (select "id" from (select "id", "sort_0" from (select m."id" as "id", m."id" as "sort_0" from (select e."id", e."note", rank() over (partition by e."note" order by e."id" asc) as "head_rank" from "public"."items" e where e."note" is not null) m where m."head_rank" = 1 order by "sort_0" asc) heads union all select "id", "sort_0" from (select m."id" as "id", m."id" as "sort_0" from "public"."items" m where m."note" is null order by "sort_0" asc) unkeyed order by "sort_0" asc limit 1) first) order by m."id" asc limit 1',
+);
+// Without a filter the filter's parameters are gone, and without a single-column primary key nothing is sent.
+assert.deepEqual(parameters, []);
+const paired = defineTable<{left: string; right: string}>({name: "pairs", primaryKey: ["left", "right"], columns: {left: "left", right: "right"}});
+await assert.rejects(findFirstPartitionHead(new Repository(port, paired), {
+  head: {partitionKey: "left", partitionOrder: ["right"]}, orderBy: c => c.right.asc(),
+}), /single-column primary key/);
+await assert.rejects(findFirstValues(new Repository(port, paired), {
+  first: {column: "right", head: {partitionKey: "left", partitionOrder: ["right"]}, orderBy: c => c.right.asc()},
+}), /single-column primary key/);
 rows = [{firstQty: null, maxNote: "z"}];
 const firstValues = await findFirstValues(strictRepo, {
   firstQty: {
@@ -173,9 +186,17 @@ const firstValues = await findFirstValues(strictRepo, {
 assert.deepEqual(firstValues, {firstQty: null, maxNote: "z"});
 assert.equal(
   sql,
-  'select (select m."quantity" from "public"."items" m where (m."quantity" >= $1) and (m."note" is null or not exists (select 1 from "public"."items" e where e."note" = m."note" and e."id" < m."id")) order by m."quantity" asc limit 1) as "firstQty", (select m."note" from "public"."items" m where (m."note" is not null) order by m."note" desc limit 1) as "maxNote"',
+  'select (select m."quantity" from "public"."items" m where m."id" = (select "id" from (select "id", "sort_0" from (select m."id" as "id", m."quantity" as "sort_0" from (select e."id", e."quantity", e."note", rank() over (partition by e."note" order by e."id" asc) as "head_rank" from "public"."items" e where e."note" is not null) m where m."head_rank" = 1 and ("quantity" >= $1) order by "sort_0" asc) heads union all select "id", "sort_0" from (select m."id" as "id", m."quantity" as "sort_0" from "public"."items" m where m."note" is null and ("quantity" >= $1) order by "sort_0" asc) unkeyed order by "sort_0" asc limit 1) first) order by m."quantity" asc limit 1) as "firstQty", (select m."note" from "public"."items" m where (m."note" is not null) order by m."note" desc limit 1) as "maxNote"',
 );
 assert.deepEqual(parameters, [1]);
+rows = [];
+await findFirstPartitionHead(strictRepo, {
+  head: {partitionKey: "note", partitionOrder: [{column: "quantity", direction: "desc"}, "id"]}, orderBy: c => c.id.asc(),
+});
+assert.match(sql, /order by e\."quantity" desc nulls last, e\."id" asc\) as "head_rank"/);
+await assert.rejects(findFirstPartitionHead(strictRepo, {
+  head: {partitionKey: "note", partitionOrder: [{column: "id", direction: "up" as never}]}, orderBy: c => c.id.asc(),
+}), /Unsupported sort direction: up/);
 await assert.rejects(findFirstPartitionHead(strictRepo, {head: undefined as never, orderBy: c => c.id.asc()}), /Partition head condition must be an object\./);
 await assert.rejects(findFirstPartitionHead(strictRepo, {head: {partitionKey: "note", partitionOrder: []}, orderBy: c => c.id.asc()}), /partition order/);
 await assert.rejects(findFirstValues(strictRepo, {}), /at least one query/);

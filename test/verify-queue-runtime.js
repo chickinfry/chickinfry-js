@@ -91,7 +91,7 @@ test("pendingUntil evaluates every wake source in a single query and decodes nul
   };
   assert.equal(await pendingUntil(port, now), undefined);
   assert.equal(queries.length, 1);
-  assert.match(queries[0].sql, /not exists/i);
+  assert.match(queries[0].sql, /rank\(\) over \(partition by e\."ordering_key" order by e\."leased_until" asc nulls last, e\."attempts" desc nulls last, e\."send_seq" asc, e\."id" asc\) as "head_rank"/);
   assert.deepEqual(queries[0].params, []);
   rowResult = {available: "2026-12-09 00:05:00+00", leased: "2026-12-09 00:01:00+00", failed: "2026-12-09 00:00:00+00"};
   assert.equal(await pendingUntil(port, now), now + 60_000);
@@ -99,6 +99,17 @@ test("pendingUntil evaluates every wake source in a single query and decodes nul
   rowResult = {available: "2026-12-08 23:59:00+00", leased: null, failed: null};
   assert.equal(await pendingUntil(port, now), now);
   assert.equal(queries.length, 3);
+  // Without the failed source, the failed column is neither read nor needed, and only failed messages leave nothing due.
+  const sources = (sql) => ["available", "leased", "failed"].filter((alias) => sql.includes(` as "${alias}"`));
+  assert.deepEqual(sources(queries[0].sql), ["available", "leased", "failed"]);
+  const before = queries.length;
+  rowResult = {available: null, leased: "2026-12-09 00:01:00+00"};
+  assert.equal(await pendingUntil(port, now, {failed: false}), now + 60_000);
+  assert.equal(queries.length, before + 1);
+  assert.deepEqual(sources(queries.at(-1).sql), ["available", "leased"]);
+  assert.deepEqual(queries.at(-1).params, []);
+  rowResult = {available: null, leased: null};
+  assert.equal(await pendingUntil(port, now, {failed: false}), undefined);
 });
 
 const url = process.env.CHIK_TEST_DATABASE_URL;
@@ -148,19 +159,81 @@ test("failed-message retention uses the same boundary for listing, both retry ta
         query: (...args) => { statements++; return port.query(...args); },
         transaction: work => { transactions++; return port.transaction(() => work(counted)); },
       };
-      assert.equal(await pruneFailed(counted, now), 64);
+      assert.equal(await pruneFailed(counted, now, 0), 64);
       assert.equal(transactions, 1);
       assert.equal(statements, 1 + 2 * 64);
       assert.equal(await pendingUntil(port, now), now);
-      assert.equal(await pruneFailed(port, now), 3);
-      assert.equal(await pruneFailed(port, now), 0);
+      assert.equal(await pruneFailed(port, now, 0), 3);
+      assert.equal(await pruneFailed(port, now, 0), 0);
       assert.deepEqual((await port.query("select id from app_queue_messages", [])).map(({id}) => id), [ids[2]]);
     });
   }
 });
 
+test("pruneFailed removes page after page while a page is full and the budget lasts", async t => {
+  const sql = new DatabaseSync(":memory:");
+  t.after(() => sql.close());
+  sql.exec("create table app_queue_messages (send_seq integer primary key, id text unique, operation text, input text, content_hash text," +
+    " idempotency_key text, ordering_key text, max_retries integer, attempts integer, fence integer, available_at text," +
+    " leased_until text, failed_at text, last_error_code text, created_at text)");
+  const now = Date.UTC(2026, 11, 9);
+  const expired = new Date(now - 8 * day).toISOString();
+  const fill = (count) => {
+    sql.exec("delete from app_queue_messages");
+    const insert = sql.prepare("insert into app_queue_messages (id, operation, input, content_hash, ordering_key, max_retries, attempts," +
+      " fence, available_at, failed_at, last_error_code, created_at) values (?, 'a.b', '{}', 'h', null, 0, 1, 0, ?, ?, 'boom', ?)");
+    for (let index = 0; index < count; index++) insert.run("00000000-0000-4000-8000-" + String(index).padStart(12, "0"), expired, expired, expired);
+  };
+  let transactions = 0, clock = 0, pageMs = 60 * 60_000;
+  const real = Object.getOwnPropertyDescriptor(globalThis, "performance");
+  // The clock moves by pageMs with every page, so the budget decides the number of pages without waiting.
+  Object.defineProperty(globalThis, "performance", {configurable: real.configurable, enumerable: real.enumerable, writable: true, value: {now: () => clock}});
+  t.after(() => Object.defineProperty(globalThis, "performance", real));
+  const port = {
+    async query(statement, params) {
+      const query = sql.prepare(statement.replaceAll('"public".', "").replace(/\$(\d+)/g, "?$1"));
+      return query.all(Object.fromEntries(params.map((value, index) => [String(index + 1), value])));
+    },
+    async transaction(work) {
+      transactions++;
+      clock += pageMs;
+      sql.exec("begin");
+      try {
+        const result = await work(port);
+        sql.exec("commit");
+        return result;
+      } catch (error) {
+        sql.exec("rollback");
+        throw error;
+      }
+    },
+  };
+  const left = () => port.query("select count(*) as count from app_queue_messages where failed_at is not null", []).then(([row]) => row.count);
+  const hour = 60 * 60_000;
+  // Five hours clear a backlog of any size, three pages at most when two and a half hours remain after a page.
+  fill(300);
+  assert.equal(await pruneFailed(port, now, 5 * hour), 300);
+  assert.equal(transactions, 5);
+  assert.equal(await left(), 0);
+  fill(300);
+  assert.equal(await pruneFailed(port, now, 2.5 * hour), 192);
+  assert.equal(transactions, 5 + 3);
+  assert.equal(await left(), 108);
+  // The first page always runs, and the default budget lets one call clear a large backlog.
+  fill(300);
+  assert.equal(await pruneFailed(port, now, 0), 64);
+  assert.equal(await left(), 236);
+  // Forty pages of 100 ms take 4 s of the default 5 s budget.
+  clock = 0;
+  pageMs = 100;
+  fill(2500);
+  assert.equal(await pruneFailed(port, now), 2500);
+  assert.equal(await left(), 0);
+  assert.equal(transactions, 8 + 1 + 40);
+});
+
 // The same columns, types and indexes as the queue schema the compiler owns, send_seq included.
-async function queue(t) {
+async function queue(t, declared = true) {
   const {createPostgresPort} = await import("../internal/database/dist/postgres.js");
   const port = createPostgresPort(url);
   await port.query("drop table if exists app_queue_messages", []);
@@ -171,6 +244,8 @@ async function queue(t) {
     ["app_queue_messages_ordering", "(ordering_key, send_seq, id)"], ["app_queue_messages_failed", "(failed_at, id)"]]) {
     await port.query("create index " + name + " on app_queue_messages " + columns, []);
   }
+  // The partial ordering index arrived after the three indexes above, so customer databases without it are read too.
+  if (declared) await port.query("create index app_queue_messages_active on app_queue_messages (ordering_key, send_seq, id) where failed_at is null", []);
   t.after(async () => {
     await port.query("drop table if exists app_queue_messages", []);
     await port.close();
@@ -527,12 +602,101 @@ test("readyMessage and pendingUntil run in O(1) queries past 2048 blocked follow
   const metered = countQueries(port);
   const claimed = await claim(metered.port, now + 10);
   assert.equal(claimed?.id, ready.id);
-  // One NOT EXISTS select plus one fenced update, independent of blocked key/follower count.
-  assert.equal(metered.reset(), 2);
+  // The lookup, the lock of the key, the lookup within the key and one fenced update, independent of blocked key/follower count.
+  assert.equal(metered.reset(), 4);
   assert.equal(await finish(port, claimed, null, now + 10), "completed");
   assert.equal(await pendingUntil(metered.port, now + 10), now + 5 * minute);
   assert.equal(metered.reset(), 1);
 });
+
+// The customer port as the platform opens it: each statement in a transaction with the fixed limits of 15 s per
+// statement and 5 s per lock wait, so a lookup that outgrows the limits fails with 57014 instead of running on.
+function withinLimits(port) {
+  const limited = (tx) => ({
+    query: (sql, params) => tx.query(sql, params),
+    transaction() { throw new Error("Nested transactions are not supported."); },
+  });
+  const start = async (tx) => {
+    await tx.query("select set_config('statement_timeout', '15s', true), set_config('lock_timeout', '5s', true)", []);
+  };
+  return {
+    query: (sql, params) => port.transaction(async tx => { await start(tx); return tx.query(sql, params); }),
+    transaction: (work) => port.transaction(async tx => { await start(tx); return work(limited(tx)); }),
+  };
+}
+
+// Stores messages of one ordering key in send order. Each part is [count, availableAt, failedAt, attempts].
+async function fillKey(port, parts) {
+  for (const [count, availableAt, failedAt, attempts] of parts) {
+    await port.query(
+      "insert into app_queue_messages (id, operation, input, content_hash, ordering_key, max_retries, attempts, fence, available_at, failed_at, last_error_code, created_at) " +
+      "select gen_random_uuid(), 'a.b', '{}', 'h', 'k', 0, $4, 0, $1, $2::timestamptz, case when $2::timestamptz is null then null else 'boom' end, $1 " +
+      "from generate_series(1, $3)",
+      [availableAt, failedAt, count, attempts]);
+  }
+}
+
+const indexStates = [["with the partial ordering index", true], ["with the three earlier indexes only", false]];
+
+for (const [label, declared] of indexStates) {
+  test("thousands of kept failures and waiting followers of one key stay within the statement limit: " + label, {skip: !url, timeout: 120000}, async t => {
+    const now = Date.UTC(2026, 11, 9);
+    const port = await queue(t, declared);
+    await fillKey(port, [
+      [8000, new Date(now - 2 * 60 * minute).toISOString(), new Date(now - 60 * minute).toISOString(), 3],
+      [1, new Date(now + minute).toISOString(), null, 1],
+      [7999, new Date(now - minute).toISOString(), null, 0],
+    ]);
+    await port.query("vacuum analyze app_queue_messages", []);
+    const customer = withinLimits(port);
+    // The head waits for its retry, so every follower is held back and no message can run.
+    assert.equal(await claim(customer, now), undefined);
+    assert.equal(await pendingUntil(customer, now), now + minute);
+    // Once the retry is due, the head runs first and a follower follows.
+    const head = await claim(customer, now + minute);
+    assert.equal(head?.attempts, 2);
+    assert.equal(await finish(customer, head, null, now + minute), "completed");
+    assert.equal((await claim(customer, now + minute))?.attempts, 1);
+  });
+
+  test("a due head behind 4,300 kept failures and 60,000 waiting followers is claimed twice: " + label, {skip: !url, timeout: 120000}, async t => {
+    const now = Date.UTC(2026, 11, 9);
+    const port = await queue(t, declared);
+    await fillKey(port, [
+      [4300, new Date(now - 2 * 60 * minute).toISOString(), new Date(now - 60 * minute).toISOString(), 3],
+      [1, new Date(now - 1000).toISOString(), null, 1],
+      [59999, new Date(now - 60 * minute).toISOString(), null, 0],
+    ]);
+    await port.query("vacuum analyze app_queue_messages", []);
+    const customer = withinLimits(port);
+    // The head is on its second run. The follower behind it has an earlier available time, so it is read first.
+    const head = await claim(customer, now);
+    assert.equal(head?.attempts, 2);
+    assert.equal(await finish(customer, head, null, now), "completed");
+    const follower = await claim(customer, now);
+    assert.equal(follower?.attempts, 1);
+    assert.equal(await finish(customer, follower, null, now), "completed");
+  });
+
+  test("without table statistics, a claim after removing 2,500 expired failures stays within the statement limit: " + label, {skip: !url, timeout: 120000}, async t => {
+    const now = Date.UTC(2026, 11, 9);
+    const port = await queue(t, declared);
+    // Autovacuum is off, as on a database whose owner disabled it, so the table never gets statistics.
+    await port.query("alter table app_queue_messages set (autovacuum_enabled = false)", []);
+    await fillKey(port, [
+      [2500, new Date(now - 10 * day).toISOString(), new Date(now - 9 * day).toISOString(), 3],
+      [16000, new Date(now - minute).toISOString(), null, 0],
+    ]);
+    const customer = withinLimits(port);
+    for (let calls = 0; ; calls++) {
+      assert.ok(calls < 100, "pruneFailed ends");
+      if (await pruneFailed(customer, now) === 0) break;
+    }
+    assert.equal((await port.query("select count(*)::int as count from app_queue_messages where failed_at is not null", []))[0].count, 0);
+    assert.equal((await port.query("select reltuples::text as tuples from pg_class where relname = 'app_queue_messages'", []))[0].tuples, "-1");
+    assert.equal((await claim(customer, now))?.attempts, 1);
+  });
+}
 
 test("pendingUntil reads every wake source in one snapshot so a concurrent unkeyed release is never missed", {skip: !url, timeout: 120000}, async t => {
   const port = await queue(t);
@@ -602,4 +766,128 @@ test("a retried failed message claims behind still-active same-key messages", {s
   assert.equal(await finish(port, head, null, now + 2000), "completed");
   const tail = await claim(port, now + 2000);
   assert.equal(tail?.id, failed.id);
+});
+
+// Two connections of their own, for transactions that overlap.
+async function connections(t) {
+  const {createPostgresPort} = await import("../internal/database/dist/postgres.js");
+  const ports = [createPostgresPort(url), createPostgresPort(url)];
+  t.after(() => Promise.all(ports.map(port => port.close())));
+  return ports;
+}
+
+// Runs work in a transaction and leaves it open until the returned function is called.
+async function openTransaction(port, work) {
+  let commit, ready;
+  const released = new Promise(resolve => { commit = resolve; });
+  const worked = new Promise(resolve => { ready = resolve; });
+  const done = port.transaction(async tx => {
+    const result = await work(tx);
+    ready(result);
+    await released;
+  });
+  const result = await Promise.race([worked, done]);
+  return {result, commit: () => { commit(); return done; }};
+}
+
+test("an earlier send that commits late waits for the running message of its key and for its retry", {skip: !url, timeout: 120000}, async t => {
+  const port = await queue(t);
+  const [sender] = await connections(t);
+  const now = Date.UTC(2026, 11, 9);
+  const late = await openTransaction(sender, tx => enqueue(tx, {operation: "late", input: {}, retries: 0, orderingKey: "k"}, now));
+  const second = await enqueue(port, {operation: "second", input: {}, retries: 1, orderingKey: "k"}, now);
+  const running = await claim(port, now);
+  assert.equal(running?.id, second.id);
+  await late.commit();
+  assert.ok(Number((await row(port, late.result.id)).send_seq) < Number((await row(port, second.id)).send_seq));
+  assert.equal(await claim(port, now + 1), undefined);
+  assert.equal(await pendingUntil(port, now + 1), now + minute);
+  // The message that has started keeps the key while it waits for its next run, and its retry comes first.
+  assert.equal(await finish(port, running, "operation_failed", now + 1), "retried");
+  assert.equal(await claim(port, now + 2), undefined);
+  assert.equal(await pendingUntil(port, now + 2), now + 1 + minute);
+  const retry = await claim(port, now + 1 + minute);
+  assert.deepEqual([retry?.id, retry?.attempts], [second.id, 2]);
+  assert.equal(await claim(port, now + 1 + minute), undefined);
+  assert.equal(await finish(port, retry, null, now + 1 + minute), "completed");
+  assert.equal((await claim(port, now + 1 + minute))?.id, late.result.id);
+});
+
+test("a run whose lease has ended keeps its key ahead of an earlier send that committed late", {skip: !url, timeout: 120000}, async t => {
+  const port = await queue(t);
+  const [sender] = await connections(t);
+  const now = Date.UTC(2026, 11, 9);
+  const late = await openTransaction(sender, tx => enqueue(tx, {operation: "late", input: {}, retries: 0, orderingKey: "k"}, now));
+  const second = await enqueue(port, {operation: "second", input: {}, retries: 1, orderingKey: "k"}, now);
+  assert.equal((await claim(port, now))?.id, second.id);
+  await late.commit();
+  assert.equal(await claim(port, now + minute), undefined);
+  assert.equal((await row(port, second.id)).last_error_code, "lease_expired");
+  assert.equal((await claim(port, now + 2 * minute))?.id, second.id);
+});
+
+test("retryFailed moves a message behind a send it cannot see yet and never beside a running one", {skip: !url, timeout: 120000}, async t => {
+  const port = await queue(t);
+  const [reviver, sender] = await connections(t);
+  const now = Date.UTC(2026, 11, 9);
+  const failed = await enqueue(port, {operation: "failed", input: {}, retries: 0, orderingKey: "k"}, now);
+  assert.equal(await finish(port, await claim(port, now), "operation_failed", now), "failed");
+  // A send of the key is stored but not committed while the failed message is set to run again.
+  const hidden = await openTransaction(sender, tx => enqueue(tx, {operation: "hidden", input: {}, retries: 0, orderingKey: "k"}, now));
+  // retryFailed opens its own transaction, so this port keeps it open after the work.
+  let commit, worked;
+  const released = new Promise(resolve => { commit = resolve; });
+  const ready = new Promise(resolve => { worked = resolve; });
+  const held = {
+    query: (...args) => reviver.query(...args),
+    transaction: work => reviver.transaction(async tx => { const result = await work(tx); worked(); await released; return result; }),
+  };
+  const retrying = retryFailed(held, {ids: [failed.id]}, now);
+  await Promise.race([ready, retrying]);
+  await hidden.commit();
+  const running = await claim(port, now);
+  assert.equal(running?.id, hidden.result.id);
+  const third = await enqueue(port, {operation: "third", input: {}, retries: 0, orderingKey: "k"}, now);
+  commit();
+  assert.equal(await retrying, 1);
+  assert.ok(Number((await row(port, failed.id)).send_seq) > Number((await row(port, running.id)).send_seq));
+  assert.equal(await claim(port, now), undefined);
+  assert.equal(await finish(port, running, null, now), "completed");
+  const next = await claim(port, now);
+  assert.equal(next?.id, failed.id);
+  assert.equal(await claim(port, now), undefined);
+  assert.equal(await finish(port, next, null, now), "completed");
+  assert.equal((await claim(port, now))?.id, third.id);
+});
+
+test("overlapping claims never hold two messages of one key", {skip: !url, timeout: 120000}, async t => {
+  const port = await queue(t);
+  const [first, second] = await connections(t);
+  const now = Date.UTC(2026, 11, 9);
+  const late = await openTransaction(second, tx => enqueue(tx, {operation: "late", input: {}, retries: 0, orderingKey: "k"}, now));
+  const running = await enqueue(port, {operation: "running", input: {}, retries: 0, orderingKey: "k"}, now);
+  // The first claim has written its lease but not committed it when the earlier send becomes visible.
+  let commit, leased;
+  const released = new Promise(resolve => { commit = resolve; });
+  const written = new Promise(resolve => { leased = resolve; });
+  const held = {
+    query: (...args) => first.query(...args),
+    transaction: work => first.transaction(async tx => { const result = await work(tx); leased(); await released; return result; }),
+  };
+  const firstClaim = claim(held, now);
+  await Promise.race([written, firstClaim]);
+  await late.commit();
+  let settled = false;
+  const secondClaim = claim(second, now).finally(() => { settled = true; });
+  // The second claim either ends without the lease in sight, which is the defect, or waits for the key.
+  for (let tries = 0; !settled && tries < 500; tries++) {
+    const [{waiting}] = await port.query("select count(*)::int as waiting from pg_locks where locktype = 'advisory' and not granted" +
+      " and database = (select oid from pg_database where datname = current_database())", []);
+    if (waiting > 0) break;
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
+  commit();
+  assert.equal((await firstClaim)?.id, running.id);
+  assert.equal(await secondClaim, undefined);
+  assert.equal((await row(port, late.result.id)).leased_until, null);
 });

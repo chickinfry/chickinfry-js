@@ -1,4 +1,4 @@
-import { findFirstPartitionHead, findFirstValues, insertIfAbsent, type PartitionHeadCondition } from "../orm-internal.js";
+import { findFirstPartitionHead, findFirstValues, insertIfAbsent, type FirstValueQueries, type PartitionHeadCondition } from "../orm-internal.js";
 import { and, createDatabase, or, type AppQueueMessagesInsert, type AppQueueMessagesRow, type Database, type DatabasePort } from "./private/database.js";
 
 /** The result of {@link enqueue}: the message ID, or why the message was not stored. */
@@ -35,7 +35,8 @@ function digestID(digest: Uint8Array): string {
  * key waits for the first transaction instead of aborting the caller's transaction on a unique violation.
  * A key is remembered while its message is stored, including while kept as failed; call {@link retryFailed}
  * to run a failed message again. Messages of one ordering key are claimed in the order the database assigned
- * their send sequence, which follows the order in which sends were stored.
+ * their send sequence, which follows the order in which sends were stored. A message that has started to run keeps
+ * its key until it completes or fails, also when an earlier send commits after that.
  */
 export async function enqueue(port: DatabasePort, message: unknown, now = Date.now()): Promise<EnqueueResult> {
   if (message === null || typeof message !== "object" || Array.isArray(message)) return { error: "invalid_argument" };
@@ -114,18 +115,44 @@ const runMs = 30_000;
 const retentionMs = 7 * 24 * 60 * 60_000;
 const leaseMs = runMs + 30_000;
 const pageSize = 64;
+/** How long one {@link pruneFailed} call may spend on the pages after the first. */
+const pruneBudgetMs = 5_000;
 /** The most failed messages that {@link retryFailed} and {@link deleteFailed} read at once. */
 const targetLimit = 1000;
 // The column has no length limit of its own and the code comes from customer code.
 const errorCodeLimit = 255;
 const invalidTarget = "A failed-message target names up to 1000 messages, or every failed message.";
 
-/** Matches unkeyed messages or the earliest non-failed message of each ordering key. */
+/**
+ * Matches unkeyed messages or the one message of each ordering key that may run: the running one, else the one
+ * waiting for its next run, else the earliest non-failed one. Send order alone does not tell, because a send can
+ * commit after a later send of its key has started to run.
+ */
 const activeOrderingHead: PartitionHeadCondition<AppQueueMessagesRow> = {
   partitionKey: "orderingKey",
-  partitionOrder: ["sendSeq", "id"],
+  partitionOrder: [{ column: "leasedUntil", direction: "asc" }, { column: "attempts", direction: "desc" }, "sendSeq", "id"],
   siblingWhere: c => c.failedAt.isNull(),
 };
+
+/** The first-value lookup of each wake source {@link pendingUntil} can read. */
+const wakeSources = {
+  available: {
+    column: "availableAt",
+    where: c => and(c.failedAt.isNull(), c.leasedUntil.isNull()),
+    head: activeOrderingHead,
+    orderBy: c => [c.availableAt.asc(), c.id.asc()],
+  },
+  leased: {
+    column: "leasedUntil",
+    where: c => and(c.failedAt.isNull(), c.leasedUntil.isNotNull()),
+    orderBy: c => c.leasedUntil.asc(),
+  },
+  failed: {
+    column: "failedAt",
+    where: c => c.failedAt.isNotNull(),
+    orderBy: c => [c.failedAt.asc(), c.id.asc()],
+  },
+} satisfies FirstValueQueries<AppQueueMessagesRow>;
 
 /** A condition on the message row, as the repository's conditional update takes it. */
 type RowFilter = Parameters<Database["appQueueMessages"]["updateIf"]>[1];
@@ -137,49 +164,70 @@ function retryDelayMs(attempts: number): number {
 
 /**
  * The first message that can run now, or `undefined`. Messages of one ordering key run in order: the next one
- * waits until the earlier one has failed or is gone, whatever run or retry the earlier one is in.
+ * waits until the earlier one has failed or is gone, whatever run or retry the earlier one is in. With an
+ * `orderingKey`, only the messages of that key are read.
  */
-async function readyMessage(tx: Database, at: string): Promise<AppQueueMessagesRow | undefined> {
+async function readyMessage(tx: Database, at: string, orderingKey?: string): Promise<AppQueueMessagesRow | undefined> {
   return findFirstPartitionHead(tx.appQueueMessages, {
-    where: c => and(c.failedAt.isNull(), c.availableAt.lte(at), or(c.leasedUntil.isNull(), c.leasedUntil.lte(at))),
-    head: activeOrderingHead,
+    where: c => and(c.failedAt.isNull(), c.availableAt.lte(at), or(c.leasedUntil.isNull(), c.leasedUntil.lte(at)),
+      ...(orderingKey === undefined ? [] : [c.orderingKey.eq(orderingKey)])),
+    head: orderingKey === undefined ? activeOrderingHead
+      : { ...activeOrderingHead, siblingWhere: c => and(c.failedAt.isNull(), c.orderingKey.eq(orderingKey)) },
     orderBy: c => [c.availableAt.asc(), c.id.asc()],
   });
 }
 
+/** Holds back every other claim of the ordering key until the transaction ends. */
+async function lockOrderingKey(tx: DatabasePort, orderingKey: string): Promise<void> {
+  const digest = await sha256("chickinfry.queue.ordering\0" + orderingKey);
+  // Two keys with the same lock only wait for each other.
+  const lock = new DataView(digest.buffer).getBigInt64(0);
+  await tx.query("select pg_advisory_xact_lock(cast($1 as bigint))", [lock.toString()]);
+}
+
 /**
- * Claims one message for the caller's run. Two callers never claim the same message while its lease holds.
+ * Claims one message for the caller's run. Two callers never claim the same message while its lease holds, and
+ * never hold two messages of one ordering key.
  *
  * A message whose lease has ended is a run that never settled, so it counts as a failed run: it waits like a
  * retry, or fails when no run is left.
  */
 export async function claim(port: DatabasePort, now = Date.now()): Promise<QueueClaim | undefined> {
   const at = new Date(now).toISOString();
-  return createDatabase(port).transaction(async tx => {
-    const messages = tx.appQueueMessages;
-    let unsettled = 0;
-    for (;;) {
-      const candidate = await readyMessage(tx, at);
-      if (!candidate) return undefined;
+  let unsettled = 0;
+  for (;;) {
+    // Each message has its own transaction, so a caller holds the lock of one ordering key at a time.
+    const result = await port.transaction(async (tx): Promise<QueueClaim | "none" | "unsettled" | "changed"> => {
+      const database = createDatabase(tx);
+      let candidate = await readyMessage(database, at);
+      if (!candidate) return "none";
+      if (candidate.orderingKey !== null) {
+        // The lookup cannot see an uncommitted claim of another message of the key. Under the lock no such claim
+        // is left, and a new statement sees the committed ones.
+        await lockOrderingKey(tx, candidate.orderingKey);
+        candidate = await readyMessage(database, at, candidate.orderingKey);
+        if (!candidate) return "changed";
+      }
+      const { id, fence, attempts, maxRetries, leasedUntil } = candidate;
       // The fence in the condition keeps two callers from settling or claiming the same row.
-      const current: RowFilter = c => and(c.failedAt.isNull(), c.availableAt.lte(at), or(c.leasedUntil.isNull(), c.leasedUntil.lte(at)), c.fence.eq(candidate.fence));
-      if (candidate.leasedUntil !== null) {
-        if (unsettled === pageSize) return undefined;
-        unsettled++;
-        const exhausted = candidate.attempts >= candidate.maxRetries + 1;
-        await messages.updateIf({ id: candidate.id }, current, exhausted
+      const current: RowFilter = c => and(c.failedAt.isNull(), c.availableAt.lte(at), or(c.leasedUntil.isNull(), c.leasedUntil.lte(at)), c.fence.eq(fence));
+      if (leasedUntil !== null) {
+        if (unsettled === pageSize) return "none";
+        await database.appQueueMessages.updateIf({ id }, current, attempts >= maxRetries + 1
           ? { failedAt: at, leasedUntil: null, lastErrorCode: "lease_expired" }
-          : { availableAt: new Date(now + retryDelayMs(candidate.attempts)).toISOString(), leasedUntil: null, lastErrorCode: "lease_expired" });
-        continue;
+          : { availableAt: new Date(now + retryDelayMs(attempts)).toISOString(), leasedUntil: null, lastErrorCode: "lease_expired" });
+        return "unsettled";
       }
-      const claimed = await messages.updateIf({ id: candidate.id }, current,
-        { attempts: candidate.attempts + 1, fence: candidate.fence + 1, leasedUntil: new Date(now + leaseMs).toISOString() });
-      if (claimed) {
-        return { id: claimed.id, operation: claimed.operation, input: claimed.input, orderingKey: claimed.orderingKey,
-          attempts: claimed.attempts, maxRetries: claimed.maxRetries, fence: claimed.fence, deadlineAt: now + runMs };
-      }
-    }
-  });
+      const claimed = await database.appQueueMessages.updateIf({ id }, current,
+        { attempts: attempts + 1, fence: fence + 1, leasedUntil: new Date(now + leaseMs).toISOString() });
+      if (!claimed) return "changed";
+      return { id: claimed.id, operation: claimed.operation, input: claimed.input, orderingKey: claimed.orderingKey,
+        attempts: claimed.attempts, maxRetries: claimed.maxRetries, fence: claimed.fence, deadlineAt: now + runMs };
+    });
+    if (typeof result === "object") return result;
+    if (result === "none") return undefined;
+    if (result === "unsettled") unsettled++;
+  }
 }
 
 /**
@@ -232,50 +280,51 @@ function failedCutoff(now: number): string {
 }
 
 /**
- * Removes the messages at or past the retention boundary, oldest first, and returns how many. One call removes at
- * most one page in one transaction, so a large backlog cannot hold its caller. {@link pendingUntil} stays due while
- * expired messages remain.
+ * Removes the messages at or past the retention boundary, oldest first, and returns how many. Each page of
+ * messages is removed in its own transaction. While a page was removed in full and `budgetMs` has not passed,
+ * the next page follows at once, so one call clears a backlog without holding its caller for more than the budget
+ * and one page. A page that removed less than a full page ends the call, because nothing suggests more expired
+ * messages. {@link pendingUntil} stays due while expired messages remain.
  */
-export async function pruneFailed(port: DatabasePort, now = Date.now()): Promise<number> {
+export async function pruneFailed(port: DatabasePort, now = Date.now(), budgetMs = pruneBudgetMs): Promise<number> {
   const before = failedCutoff(now);
-  return createDatabase(port).transaction(async tx => {
-    const expired = await tx.appQueueMessages.findMany({
-      where: c => c.failedAt.lte(before), orderBy: c => [c.failedAt.asc(), c.id.asc()], limit: pageSize,
+  const startedAt = performance.now();
+  let total = 0;
+  for (;;) {
+    const removed = await createDatabase(port).transaction(async tx => {
+      const expired = await tx.appQueueMessages.findMany({
+        where: c => c.failedAt.lte(before), orderBy: c => [c.failedAt.asc(), c.id.asc()], limit: pageSize,
+      });
+      let removed = 0;
+      for (const { id, failedAt } of expired) {
+        if (await removeFailed(tx, id, failedAt)) removed++;
+      }
+      return removed;
     });
-    let removed = 0;
-    for (const { id, failedAt } of expired) {
-      if (await removeFailed(tx, id, failedAt)) removed++;
-    }
-    return removed;
-  });
+    total += removed;
+    // The first page always runs. A later one runs only after a full page, and only within the budget.
+    if (removed < pageSize || performance.now() - startedAt >= budgetMs) return total;
+  }
+}
+
+/** The wake sources {@link pendingUntil} reads. */
+export interface PendingUntilOptions {
+  /** `false` leaves failed messages out, so the time to remove them never keeps the queue due. */
+  readonly failed?: boolean | undefined;
 }
 
 /**
  * When the queue has to be read again, or `undefined` when it holds no message: the earliest time a waiting
  * message is available, a running one loses its lease, or a failed one has been kept long enough. Never before
- * `now`. A message waiting for an earlier one of its ordering key waits for that earlier message's available
- * or lease time instead of keeping the queue due now.
+ * `now`, and over the sources `options` keeps. A message waiting for an earlier one of its ordering key waits for
+ * that earlier message's available or lease time instead of keeping the queue due now.
  */
-export async function pendingUntil(port: DatabasePort, now = Date.now()): Promise<number | undefined> {
+export async function pendingUntil(port: DatabasePort, now = Date.now(), options: PendingUntilOptions = {}): Promise<number | undefined> {
   // Read every wake source in one statement so a concurrent settlement or release cannot slip between reads.
-  const { available, leased, failed } = await findFirstValues(createDatabase(port).appQueueMessages, {
-    available: {
-      column: "availableAt",
-      where: c => and(c.failedAt.isNull(), c.leasedUntil.isNull()),
-      head: activeOrderingHead,
-      orderBy: c => [c.availableAt.asc(), c.id.asc()],
-    },
-    leased: {
-      column: "leasedUntil",
-      where: c => and(c.failedAt.isNull(), c.leasedUntil.isNotNull()),
-      orderBy: c => c.leasedUntil.asc(),
-    },
-    failed: {
-      column: "failedAt",
-      where: c => c.failedAt.isNotNull(),
-      orderBy: c => [c.failedAt.asc(), c.id.asc()],
-    },
-  });
+  const messages = createDatabase(port).appQueueMessages;
+  const { available, leased, failed } = options.failed === false
+    ? { ...await findFirstValues(messages, { available: wakeSources.available, leased: wakeSources.leased }), failed: null }
+    : await findFirstValues(messages, wakeSources);
   const times: number[] = [];
   if (available !== null) times.push(Date.parse(available));
   if (leased !== null) times.push(Date.parse(leased));
@@ -350,19 +399,14 @@ export async function retryFailed(port: DatabasePort, target: FailedTarget, now 
   const cutoff = failedCutoff(now);
   return changeFailed(port, target, async (tx, row) => {
     // A failed row keeps its send sequence when it is revived, so it would claim ahead of later messages of its
-    // key. Replace it with a fresh row so the database assigns a sequence behind them, as the createdAt bump did.
+    // key, including those this transaction cannot see yet. Always replace it with a fresh row so the database
+    // assigns a new sequence.
     // The revival condition is rechecked on the fresh row's still-failed predecessor inside this transaction, and
     // the delete and insert commit together, so a concurrent delete or retry cannot resurrect it twice.
     const revived = await tx.appQueueMessages.updateIf({ id: row.id },
       c => and(c.failedAt.gt(cutoff), c.failedAt.eq(row.failedAt!)),
       { attempts: 0, failedAt: null, availableAt: at, createdAt: at, leasedUntil: null, lastErrorCode: null });
     if (!revived || row.orderingKey === null) return Boolean(revived);
-    const [latest] = await tx.appQueueMessages.findMany({
-      where: c => and(c.id.ne(row.id), c.orderingKey.eq(row.orderingKey!), c.failedAt.isNull()),
-      orderBy: c => c.sendSeq.desc(),
-      limit: 1,
-    });
-    if (!latest || revived.sendSeq > latest.sendSeq) return true;
     const fresh: AppQueueMessagesInsert = {
       attempts: 0, availableAt: at, contentHash: revived.contentHash, createdAt: at, failedAt: null,
       fence: revived.fence, id: revived.id, idempotencyKey: revived.idempotencyKey, input: revived.input,
