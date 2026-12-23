@@ -20,11 +20,37 @@ export interface DatabasePort {
 
 type StringKey<Row> = Extract<keyof Row, string>;
 type ComparisonOperator = "=" | "<>" | ">" | ">=" | "<" | "<=";
+const maxParameters = 65_535;
+
+function checkParameterLimit(parameters: readonly unknown[]): void {
+  if (parameters.length > maxParameters) {
+    throw new Error("Statement exceeds the database parameter limit.");
+  }
+}
+
+function pushParameter(parameters: unknown[], value: unknown): number {
+  if (parameters.length >= maxParameters) {
+    throw new Error("Statement exceeds the database parameter limit.");
+  }
+  parameters.push(value);
+  return parameters.length;
+}
+
+function queryDatabase(
+  database: DatabasePort,
+  sql: string,
+  parameters: readonly unknown[],
+): Promise<readonly Record<string, unknown>[]> {
+  checkParameterLimit(parameters);
+  return database.query(sql, parameters);
+}
+
 const comparisonOperators = new Set<string>(["=", "<>", ">", ">=", "<", "<="]);
 
 interface AnyColumn {
   readonly propertyName: string;
   readonly databaseName: string;
+  readonly kind: ColumnKind | undefined;
   encodeDatabaseValue(value: unknown): unknown;
   decodeDatabaseValue(value: unknown): unknown;
 }
@@ -64,7 +90,20 @@ interface KeysetStep {
   readonly value: unknown;
 }
 
-export type Filter = ComparisonFilter | InFilter | NullFilter | LogicalFilter | NotFilter;
+export type TextSearch = "contains" | "startsWith" | "endsWith";
+
+interface TextFilter {
+  readonly kind: TextSearch;
+  readonly column: AnyColumn;
+  readonly value: string;
+}
+
+export type Filter = ComparisonFilter | InFilter | NullFilter | TextFilter | LogicalFilter | NotFilter;
+
+/** Scalar kinds a generated column can declare; text search needs `string`. */
+export type ColumnKind = "string" | "id" | "integer" | "bigint" | "date" | "timestamp";
+
+type TextValue<Value> = NonNullable<Value> extends string ? NonNullable<Value> : never;
 
 export interface Order {
   readonly column: AnyColumn;
@@ -85,6 +124,7 @@ export class GeneratedColumn<Value> implements AnyColumn {
   constructor(
     readonly propertyName: string,
     readonly databaseName: string,
+    readonly kind: ColumnKind | undefined,
     private readonly encodeValue: (value: Value) => unknown,
     private readonly decodeValue: (value: unknown) => Value,
   ) {}
@@ -118,6 +158,18 @@ export class GeneratedColumn<Value> implements AnyColumn {
     const copy = [...values];
     if (copy.some((value) => value === undefined || value === null)) throw new Error("Filter values cannot be null or undefined; use isNull or isNotNull.");
     return { kind: "in", column: this, values: copy };
+  }
+
+  contains(value: TextValue<Value>): Filter {
+    return textSearch(this, "contains", value);
+  }
+
+  startsWith(value: TextValue<Value>): Filter {
+    return textSearch(this, "startsWith", value);
+  }
+
+  endsWith(value: TextValue<Value>): Filter {
+    return textSearch(this, "endsWith", value);
   }
 
   isNull(): Filter {
@@ -155,6 +207,8 @@ export class GeneratedColumn<Value> implements AnyColumn {
 
 export interface ColumnCodec<Value> {
   readonly databaseName: string;
+  /** The column's scalar kind. Text search requires `string`; a column without a kind rejects it. */
+  readonly kind?: ColumnKind | undefined;
   readonly encode?: ((value: Value) => unknown) | undefined;
   readonly decode?: ((value: unknown) => Value) | undefined;
 }
@@ -211,6 +265,7 @@ export function defineTable<Row extends object>(input: TableDefinitionInput<Row>
     columns[key] = new GeneratedColumn<Row[StringKey<Row>]>(
       String(key),
       databaseName,
+      codec.kind,
       codec.encode ?? ((value: Row[StringKey<Row>]) => value),
       codec.decode ?? ((value: unknown) => value as Row[StringKey<Row>]),
     );
@@ -299,6 +354,14 @@ export type Select<Row extends object> = { readonly [Key in StringKey<Row>]?: bo
 
 export type FindByIdOptions<Row extends object = object> = Pick<FindManyOptions<Row>, "lock" | "select">;
 
+/** The options of findMany without `limit`; one row is always read. */
+export type FindFirstOptions<Row extends object> = Omit<FindManyOptions<Row>, "limit">;
+
+/** A condition that must be supplied, so omitting it cannot change a whole table. */
+export type RequiredFilter<Row extends object> =
+  | Filter
+  | ((columns: TableDefinition<Row>["columns"]) => Filter);
+
 type SelectionKeys<Selection> = Selection extends object ? keyof Selection : never;
 type ExactSelection<Row extends object, Selection> = Selection & {
   readonly [Key in Exclude<SelectionKeys<Selection>, StringKey<Row>>]: never;
@@ -364,7 +427,7 @@ export class Repository<
       }
       sql += " for share";
     }
-    return this.decodeRows(await this.database.query(sql, parameters), keys);
+    return this.decodeRows(await queryDatabase(this.database, sql, parameters), keys);
   }
 
   async findById<Selection extends Select<Row>>(key: PrimaryKey, options: FindByIdOptions<Row> & { readonly select: ExactSelection<Row, Selection> }): Promise<SelectedRow<Row, Selection> | null>;
@@ -374,6 +437,17 @@ export class Repository<
     return (await this.readRows({ where: this.primaryKeyFilter(key), limit: 1, lock: options.lock, select: options.select }))[0] ?? null;
   }
 
+  /**
+   * Returns the first row matching the condition, or null when there is none. Without
+   * `orderBy` the database chooses the row, so which matching row arrives is not defined.
+   */
+  async findFirst<Selection extends Select<Row>>(options: FindFirstOptions<Row> & { readonly select: ExactSelection<Row, Selection> }): Promise<SelectedRow<Row, Selection> | null>;
+  async findFirst(options?: FindFirstOptions<Row> & { readonly select?: undefined }): Promise<Row | null>;
+  async findFirst<Selection extends Select<Row>>(options?: FindFirstOptions<Row> & { readonly select?: ExactSelection<Row, Selection> | undefined }): Promise<Partial<Row> | null>;
+  async findFirst(options: FindFirstOptions<Row> = {}): Promise<object | null> {
+    return (await this.readRows({...options, limit: 1}))[0] ?? null;
+  }
+
   async count(where?: FindManyOptions<Row>["where"]): Promise<number> {
     const parameters: unknown[] = [];
     let sql = `select count(*)::text as count from ${this.relation}`;
@@ -381,7 +455,7 @@ export class Repository<
       const filter = typeof where === "function" ? where(this.table.columns) : where;
       sql += ` where ${compileFilter(filter, this.table, parameters)}`;
     }
-    const [row] = await this.database.query(sql, parameters);
+    const [row] = await queryDatabase(this.database, sql, parameters);
     const count = typeof row?.count === "string" && /^\d+$/.test(row.count) ? Number(row.count) : NaN;
     if (!Number.isSafeInteger(count)) throw new Error("Invalid row count.");
     return count;
@@ -406,7 +480,8 @@ export class Repository<
       });
       return `(${placeholders.join(", ")})`;
     });
-    await this.database.query(
+    await queryDatabase(
+      this.database,
       `insert into ${this.relation} (${columns.join(", ")}) values ${values.join(", ")}`,
       parameters,
     );
@@ -435,7 +510,7 @@ export class Repository<
     const first = this.compileHeadFirst(options.where, options.head, order, parameters);
     const sql = `select ${this.selectList("m")} from ${this.relation} m where ${this.primaryKeyIs(first)}` +
       ` order by ${this.formatOrder(order, "m")} limit 1`;
-    return this.mapRows(await this.database.query(sql, parameters))[0];
+    return this.mapRows(await queryDatabase(this.database, sql, parameters))[0];
   }
 
   /** @internal */
@@ -469,7 +544,7 @@ export class Repository<
       columns.push({ alias, column });
     }
     const sql = `select ${projections.join(", ")}`;
-    const databaseRow = (await this.database.query(sql, parameters))[0];
+    const databaseRow = (await queryDatabase(this.database, sql, parameters))[0];
     if (typeof databaseRow !== "object" || databaseRow === null || Array.isArray(databaseRow)) {
       throw new TypeError(`${this.table.name} database row must be an object.`);
     }
@@ -522,7 +597,7 @@ export class Repository<
     }
     sql += ` returning ${this.selectList()}`;
     const parameters = keys.map((key) => this.table.columns[key].encodeDatabaseValue(record[key]));
-    return this.database.query(sql, parameters);
+    return queryDatabase(this.database, sql, parameters);
   }
 
   async update(key: PrimaryKey, patch: Update): Promise<Row> {
@@ -542,6 +617,52 @@ export class Repository<
     return this.updateMatching(and(this.primaryKeyFilter(key), filter), patch);
   }
 
+  /** Changes every row matching the required condition with one statement and returns how many rows changed. */
+  async updateMany(where: RequiredFilter<Row>, patch: Update): Promise<number> {
+    const filter = this.requiredFilter(where, "updateMany");
+    const record = inputRecord(patch, "update");
+    assertKnownInputColumns(record, this.table.updateColumns, "update");
+    const keys = this.table.updateColumns.filter((column) => Object.hasOwn(record, column) && record[column] !== undefined);
+    if (keys.length === 0) throw new Error("No columns to update.");
+    const parameters: unknown[] = [];
+    const assignments = keys.map((column) => {
+      const tableColumn = this.table.columns[column];
+      parameters.push(tableColumn.encodeDatabaseValue(record[column]));
+      return `${quoteIdentifier(tableColumn.databaseName, "column")} = ${'$'}${parameters.length}`;
+    });
+    const sql = `update ${this.relation} set ${assignments.join(", ")} where ${compileFilter(filter, this.table, parameters)}`;
+    return this.changedRowCount(sql, parameters, "updated");
+  }
+
+  /** Deletes every row matching the required condition with one statement and returns how many rows were deleted. */
+  async deleteMany(where: RequiredFilter<Row>): Promise<number> {
+    const parameters: unknown[] = [];
+    const sql = `delete from ${this.relation} where ${compileFilter(this.requiredFilter(where, "deleteMany"), this.table, parameters)}`;
+    return this.changedRowCount(sql, parameters, "deleted");
+  }
+
+  private requiredFilter(where: RequiredFilter<Row>, operation: string): Filter {
+    if (where === undefined || where === null) {
+      throw new Error(`${operation} requires a where condition; without one it would change every row.`);
+    }
+    const filter = typeof where === "function" ? where(this.table.columns) : where;
+    if (filter === undefined || filter === null) {
+      throw new Error(`${operation} requires a where condition; without one it would change every row.`);
+    }
+    return filter;
+  }
+
+  private async changedRowCount(change: string, parameters: unknown[], changed: "updated" | "deleted"): Promise<number> {
+    const [row] = await queryDatabase(
+      this.database,
+      `with ${changed} as (${change} returning 1) select count(*)::text as count from ${changed}`,
+      parameters,
+    );
+    const count = typeof row?.count === "string" && /^\d+$/.test(row.count) ? Number(row.count) : NaN;
+    if (!Number.isSafeInteger(count)) throw new Error("Invalid row count.");
+    return count;
+  }
+
   async increment(key: PrimaryKey, columns: IncrementValues<Update>): Promise<Row> {
     const record = inputRecord(columns, "increment");
     assertKnownInputColumns(record, this.table.updateColumns, "increment");
@@ -559,7 +680,7 @@ export class Repository<
     });
     const where = compileFilter(this.primaryKeyFilter(key), this.table, parameters);
     const sql = `update ${this.relation} set ${assignments.join(", ")} where ${where} returning ${this.selectList()}`;
-    return this.requireRow(await this.database.query(sql, parameters), "increment");
+    return this.requireRow(await queryDatabase(this.database, sql, parameters), "increment");
   }
 
   async incrementIf(
@@ -594,7 +715,7 @@ export class Repository<
     const filter = typeof condition === "function" ? condition(this.table.columns) : condition;
     const where = compileFilter(and(this.primaryKeyFilter(key), filter), this.table, parameters);
     const sql = `update ${this.relation} set ${assignments.join(", ")} where ${where} returning ${this.selectList()}`;
-    return this.mapRows(await this.database.query(sql, parameters))[0];
+    return this.mapRows(await queryDatabase(this.database, sql, parameters))[0];
   }
 
   private async updateMatching(filter: Filter, patch: Update): Promise<Row | undefined> {
@@ -610,14 +731,14 @@ export class Repository<
     });
     const where = compileFilter(filter, this.table, parameters);
     const sql = `update ${this.relation} set ${assignments.join(", ")} where ${where} returning ${this.selectList()}`;
-    return this.mapRows(await this.database.query(sql, parameters))[0];
+    return this.mapRows(await queryDatabase(this.database, sql, parameters))[0];
   }
 
   async delete(key: PrimaryKey): Promise<Row | null> {
     const parameters: unknown[] = [];
     const where = compileFilter(this.primaryKeyFilter(key), this.table, parameters);
     const sql = `delete from ${this.relation} where ${where} returning ${this.selectList()}`;
-    return this.mapRows(await this.database.query(sql, parameters))[0] ?? null;
+    return this.mapRows(await queryDatabase(this.database, sql, parameters))[0] ?? null;
   }
 
   private primaryKeyFilter(key: PrimaryKey): Filter {
@@ -818,6 +939,23 @@ function comparison(column: AnyColumn, operator: ComparisonOperator, value: unkn
   return { kind: "comparison", column, operator, value };
 }
 
+function textSearch(column: AnyColumn, kind: TextSearch, value: unknown): Filter {
+  if (typeof value !== "string") throw new Error("A text search value must be a string.");
+  if (value.includes("\0")) throw new Error("A text search value cannot contain NUL.");
+  return { kind, column, value };
+}
+
+/** Escapes the LIKE metacharacters so %, _ and \ match as written; the statement names \ as the escape character. */
+function escapeLikePattern(value: string): string {
+  return value.replaceAll("\\", "\\\\").replaceAll("%", "\\%").replaceAll("_", "\\_");
+}
+
+const textSearchPatterns: Record<TextSearch, (escaped: string) => string> = {
+  contains: (escaped) => `%${escaped}%`,
+  startsWith: (escaped) => `${escaped}%`,
+  endsWith: (escaped) => `%${escaped}`,
+};
+
 function compileFilter(
   filter: Filter,
   table: object,
@@ -838,8 +976,8 @@ function compileFilter(
         if (filter.value === undefined || filter.value === null) throw new Error("Filter values cannot be null or undefined; use isNull or isNotNull.");
         const encodedValue = column.encodeDatabaseValue(filter.value);
         if (encodedValue === null) throw new Error("Use isNull or isNotNull for SQL NULL.");
-        parameters.push(encodedValue);
-        return `${columnReference(column.databaseName, alias)} ${operator} $${parameters.length}`;
+        const index = pushParameter(parameters, encodedValue);
+        return `${columnReference(column.databaseName, alias)} ${operator} $${index}`;
       }
       case "in": {
         const column = validateTableColumn(filter.column, table);
@@ -848,12 +986,12 @@ function compileFilter(
           throw new Error("Filter values cannot be null or undefined; use isNull or isNotNull.");
         }
         if (filter.values.length === 0) return "1 = 0";
+        if (parameters.length + filter.values.length > maxParameters) {
+          throw new Error("Statement exceeds the database parameter limit.");
+        }
         const encoded = filter.values.map((value) => column.encodeDatabaseValue(value));
         if (encoded.some((value) => value === null)) throw new Error("Use isNull or isNotNull for SQL NULL.");
-        const placeholders = encoded.map((value) => {
-          parameters.push(value);
-          return `$${parameters.length}`;
-        });
+        const placeholders = encoded.map((value) => `$${pushParameter(parameters, value)}`);
         return `${columnReference(column.databaseName, alias)} in (${placeholders.join(", ")})`;
       }
       case "null": {
@@ -862,6 +1000,20 @@ function compileFilter(
           throw new Error("Null filter negate must be a boolean.");
         }
         return `${columnReference(column.databaseName, alias)} is ${filter.negate ? "not " : ""}null`;
+      }
+      case "contains":
+      case "startsWith":
+      case "endsWith": {
+        const column = validateTableColumn(filter.column, table);
+        if (column.kind !== "string") {
+          throw new Error(`${column.propertyName} is not a string column; contains, startsWith and endsWith need one.`);
+        }
+        if (typeof filter.value !== "string") throw new Error("A text search value must be a string.");
+        if (filter.value.includes("\0")) throw new Error("A text search value cannot contain NUL.");
+        // Encoding the raw value applies the column's text rules; the pattern only adds ASCII characters.
+        column.encodeDatabaseValue(filter.value);
+        const index = pushParameter(parameters, textSearchPatterns[filter.kind](escapeLikePattern(filter.value)));
+        return `${columnReference(column.databaseName, alias)} like ${'$'}${index} escape '\\'`;
       }
       case "and":
       case "or": {
@@ -984,11 +1136,11 @@ function matchKeysetSteps(filter: LogicalFilter, table: object, ancestors: Set<o
 }
 
 function compileKeysetSteps(steps: readonly KeysetStep[], parameters: unknown[], alias?: string): string {
+  if (parameters.length + steps.length > maxParameters) {
+    throw new Error("Statement exceeds the database parameter limit.");
+  }
   const columns = steps.map((step) => columnReference(step.column.databaseName, alias));
-  const placeholders = steps.map((step) => {
-    parameters.push(step.value);
-    return `$${parameters.length}`;
-  });
+  const placeholders = steps.map((step) => `$${pushParameter(parameters, step.value)}`);
   return `(${columns.join(", ")}) ${steps[steps.length - 1]!.operator} (${placeholders.join(", ")})`;
 }
 
@@ -1068,27 +1220,7 @@ export async function updateManyIf<Row extends object, Insert extends object, Up
   condition: Filter | ((columns: TableDefinition<NoInfer<Row>>["columns"]) => Filter),
   patch: NoInfer<Update>,
 ): Promise<number> {
-  const {table} = repository;
-  const record = inputRecord(patch, "update");
-  assertKnownInputColumns(record, table.updateColumns, "update");
-  const keys = table.updateColumns.filter(column => Object.hasOwn(record, column) && record[column] !== undefined);
-  if (keys.length === 0) throw new Error("No columns to update.");
-  const parameters: unknown[] = [];
-  const assignments = keys.map(column => {
-    const tableColumn = table.columns[column];
-    parameters.push(tableColumn.encodeDatabaseValue(record[column]));
-    return `${quoteIdentifier(tableColumn.databaseName, "column")} = $${parameters.length}`;
-  });
-  const filter = typeof condition === "function" ? condition(table.columns) : condition;
-  const where = compileFilter(filter, table, parameters);
-  const update = `update ${repository["relation"]} set ${assignments.join(", ")} where ${where}`;
-  const [row] = await repository["database"].query(
-    `with updated as (${update} returning 1) select count(*)::text as count from updated`,
-    parameters,
-  );
-  const count = typeof row?.count === "string" && /^\d+$/.test(row.count) ? Number(row.count) : NaN;
-  if (!Number.isSafeInteger(count)) throw new Error("Invalid row count.");
-  return count;
+  return repository.updateMany(condition as Filter, patch);
 }
 
 export function encodeIntegerValue(value: number | null): unknown {

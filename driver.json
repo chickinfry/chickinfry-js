@@ -146,7 +146,7 @@
     },
     {
       "path": "src/index.ts",
-      "sha256": "c03c21b52a3b89f4b5a395378acb51233c59f997bc9c970ef011059b4eb52033"
+      "sha256": "59f3ef8c56202c8d0c67190db34dd5795795ec087abb09ecbceb03d9cb9c9528"
     },
     {
       "path": "src/logging.ts",
@@ -158,7 +158,7 @@
     },
     {
       "path": "src/orm.ts",
-      "sha256": "22ab676dacedf419e403e2c59c4e69787187f90467cd3381e1accec49f5efb6e"
+      "sha256": "7851b825c9dd1c05057c1010ab3ad30e1bbeb9c04e07bfd3f7f7958241832576"
     },
     {
       "path": "src/realtime/client.ts",
