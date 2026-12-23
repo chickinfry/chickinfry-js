@@ -20,6 +20,10 @@ interface PgClient {
 }
 
 if (spawnSync("docker", ["info"], {encoding: "utf8"}).status !== 0) {
+  if (process.env.CI && process.env.CI !== "false" && process.env.CI !== "0") {
+    console.error("ORM_PG_FAILED docker is not available in CI");
+    process.exit(1);
+  }
   console.log("ORM_PG_SKIPPED docker is not available");
   process.exit(0);
 }
@@ -332,5 +336,5 @@ try {
   console.log("ORM_PG_OK");
 } finally {
   await Promise.all(clients.map((open) => open.end().catch(() => {})));
-  spawnSync("docker", ["rm", "-f", container]);
+  spawnSync("docker", ["rm", "-f", "-v", container]);
 }

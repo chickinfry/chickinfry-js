@@ -101,7 +101,7 @@ interface TextFilter {
 export type Filter = ComparisonFilter | InFilter | NullFilter | TextFilter | LogicalFilter | NotFilter;
 
 /** Scalar kinds a generated column can declare; text search needs `string`. */
-export type ColumnKind = "string" | "id" | "integer" | "bigint" | "date" | "timestamp";
+export type ColumnKind = "string" | "id" | "integer" | "bigint" | "date" | "timestamp" | "jsonb" | "boolean";
 
 type TextValue<Value> = NonNullable<Value> extends string ? NonNullable<Value> : never;
 
@@ -1005,6 +1005,9 @@ function compileFilter(
       case "startsWith":
       case "endsWith": {
         const column = validateTableColumn(filter.column, table);
+        if (column.kind === undefined) {
+          throw new Error(`${column.propertyName} has no column kind; regenerate the table definition to use contains, startsWith and endsWith.`);
+        }
         if (column.kind !== "string") {
           throw new Error(`${column.propertyName} is not a string column; contains, startsWith and endsWith need one.`);
         }

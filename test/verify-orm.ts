@@ -362,7 +362,7 @@ function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindB
 
 // Text search matches %, _ and backslash as written, binds the pattern, and checks the column kind before I/O.
 {
-  interface Note {id:string; body:string|null; weight:number; madeOn:string; madeAt:string; payload:string}
+  interface Note {id:string; body:string|null; weight:number; madeOn:string; madeAt:string; payload:string; active:boolean}
   const scalar = <Value,>(kind: Parameters<typeof encodeValue>[0], nullable = false) => ({
     kind: kind as "string" | "id" | "date" | "timestamp" | "integer",
     encode: (value: Value) => encodeValue(kind, nullable, value),
@@ -374,12 +374,13 @@ function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindB
     weight: {databaseName: "weight", ...scalar<number>("integer")},
     madeOn: {databaseName: "made_on", ...scalar<string>("date")},
     madeAt: {databaseName: "made_at", ...scalar<string>("timestamp")},
-    payload: {databaseName: "payload", kind: "jsonb" as never},
+    payload: {databaseName: "payload", kind: "jsonb"},
+    active: {databaseName: "active", kind: "boolean"},
   }});
   const textPort:DatabasePort={...port, supportsShareLock: true};
   rows = [];
   const notes = new Repository<Note,Partial<Note>,Partial<Note>,Pick<Note,"id">>(textPort,textTable);
-  const {body,id,weight,madeOn,madeAt,payload} = textTable.columns;
+  const {body,id,weight,madeOn,madeAt,payload,active} = textTable.columns;
   const like = async (filter: Filter) => {
     await notes.findMany({where: filter});
     return [sql.slice(sql.indexOf(" where ") + 1), parameters] as const;
@@ -406,25 +407,25 @@ function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindB
   for (const make of [() => body.contains("a\0b"), () => body.contains(null as never), () => body.contains(undefined as never)]) {
     assert.throws(make, /NUL|string/);
   }
-  // id, date, timestamp, jsonb and integer columns are not string columns.
+  // id, date, timestamp, jsonb, boolean and integer columns are not string columns.
   for (const filter of [
-    id.contains("0af1c2d3"), madeOn.contains("2026-01-01"), madeAt.contains("2026"), payload.contains("a"), weight.contains("1" as never),
-    madeOn.startsWith("2026"), madeAt.startsWith("2026"), payload.startsWith("a"), id.endsWith("1"), payload.endsWith("a"), weight.startsWith("1" as never), weight.endsWith("1" as never),
+    id.contains("0af1c2d3"), madeOn.contains("2026-01-01"), madeAt.contains("2026"), payload.contains("a"), active.contains("true" as never), weight.contains("1" as never),
+    madeOn.startsWith("2026"), madeAt.startsWith("2026"), payload.startsWith("a"), active.startsWith("t" as never), id.endsWith("1"), payload.endsWith("a"), active.endsWith("e" as never), weight.startsWith("1" as never), weight.endsWith("1" as never),
   ]) {
-    await assert.rejects(notes.findMany({where: filter}), /string column/);
-    await assert.rejects(notes.count(filter), /string column/);
-    await assert.rejects(notes.updateMany(filter, {body: "x"}), /string column/);
-    await assert.rejects(notes.deleteMany(filter), /string column/);
-    await assert.rejects(notes.findFirst({where: filter}), /string column/);
+    await assert.rejects(notes.findMany({where: filter}), /is not a string column/);
+    await assert.rejects(notes.count(filter), /is not a string column/);
+    await assert.rejects(notes.updateMany(filter, {body: "x"}), /is not a string column/);
+    await assert.rejects(notes.deleteMany(filter), /is not a string column/);
+    await assert.rejects(notes.findFirst({where: filter}), /is not a string column/);
   }
   await assert.rejects(notes.findMany({where: {kind: "contains", column: body, value: "a\0b"}}), /NUL/);
   const laxTable = defineTable<{id:string; body:string}>({name:"lax",primaryKey:["id"],columns:{id:"id",body:{databaseName:"body",kind:"string"}}});
   await assert.rejects(new Repository(textPort, laxTable).findMany({where: {kind: "contains", column: laxTable.columns.body, value: "a\0b"}}), /NUL/);
-  await assert.rejects(notes.findMany({where: or(body.contains("a"), {kind: "endsWith", column: id, value: "b"} as Filter)}), /string column/);
+  await assert.rejects(notes.findMany({where: or(body.contains("a"), {kind: "endsWith", column: id, value: "b"} as Filter)}), /is not a string column/);
   await assert.rejects(notes.findMany({where: {kind: "contains", column: body, value: 1} as unknown as Filter}), /string/);
   const untyped = defineTable<{id:string; body:string}>({name:"plain",primaryKey:["id"],columns:{id:"id",body:"body"}});
   const plain = new Repository(textPort, untyped);
-  await assert.rejects(plain.findMany({where: untyped.columns.body.contains("a")}), /string column/);
+  await assert.rejects(plain.findMany({where: untyped.columns.body.contains("a")}), /has no column kind.*regenerate/);
   await assert.rejects(plain.findMany({where: or(body.contains("a"), untyped.columns.body.contains("b"))}), /Undeclared table columns/);
   assert.equal(calls, beforeTextGuard, "invalid text search must never reach the database");
 }

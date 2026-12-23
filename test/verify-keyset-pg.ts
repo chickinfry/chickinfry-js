@@ -67,6 +67,14 @@ function docker(args: string[], input?: string): string {
   if (result.status !== 0) throw new Error("docker " + args.join(" ") + " failed: " + result.stderr);
   return result.stdout;
 }
+if (spawnSync("docker", ["info"], {encoding: "utf8"}).status !== 0) {
+  if (process.env.CI && process.env.CI !== "false" && process.env.CI !== "0") {
+    console.error("KEYSET_PG_FAILED docker is not available in CI");
+    process.exit(1);
+  }
+  console.log("KEYSET_PG_SKIPPED docker is not available");
+  process.exit(0);
+}
 const psql = (sql: string) => docker(["exec", "-i", name, "psql", "-U", "postgres", "-At", "-v", "ON_ERROR_STOP=1"], sql);
 const lines = (sql: string) => psql(sql).split("\n").filter((line) => line !== "");
 
@@ -149,5 +157,5 @@ try {
   console.log("\n== before, page of 50 ==\n" + page.before + "\n\n== after, page of 50 ==\n" + page.after);
   console.log("KEYSET_PG_OK");
 } finally {
-  spawnSync("docker", ["stop", name]);
+  spawnSync("docker", ["rm", "-f", "-v", name]);
 }
