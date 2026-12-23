@@ -235,7 +235,9 @@ class ReleaseSourceTest(unittest.TestCase):
         steps = workflow.split("\n  tag:\n", 1)[1].split("    steps:\n", 1)[1]
         setup, source = steps.split("      - name: Verify release source before running code\n", 1)
         self.assertNotIn("actions/checkout", setup)
-        self.assertIn('python-version: "3.15.0"', setup)
+        self.assertNotIn("actions/setup-python", setup)
+        self.assertIn('for interpreter in /usr/bin/python3 "$(command -v python3)"; do', setup)
+        self.assertIn("sys.version_info >= (3, 9)", setup)
         first = source.split("\n      - ", 1)[0]
         self.assertIn(' "$(command -v python3)" -I -B - <<\'TRUST\'\n', first)
         self.assertIn('/usr/bin/env -i LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" GH_TOKEN="$GH_TOKEN"', first)
