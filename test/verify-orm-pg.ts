@@ -333,6 +333,67 @@ try {
   assert.equal(await members.count(), 6, "a rolled back delete keeps every row");
   assert.deepEqual(await nicknames(), original);
   console.log("updateMany and deleteMany: counts, one statement each, transactions and refused input match");
+
+  // 4. incrementIf without set columns and under concurrent contention.
+  await seed();
+  const target = organizationRows[0]!;
+  assert.equal(await organizations.incrementIf({id: target.id}, c => c.weight.lt(3), {weight: 1}, {}), undefined);
+  assert.deepEqual(await organizations.findById({id: target.id}), target);
+
+  const emptyPatch = await organizations.incrementIf({id: target.id}, c => c.weight.lt(5), {weight: 1}, {});
+  assert.deepEqual(emptyPatch, {...target, weight: 4});
+  assert.equal(
+    port.statements.at(-1),
+    'update "public"."organizations" set "weight" = "weight" + $1 where ("id" = $2 and "weight" < $3) returning "id", "name", "note", "weight"',
+  );
+
+  const omittedPatch = await organizations.incrementIf({id: target.id}, c => c.weight.lt(5), {weight: 1});
+  assert.deepEqual(omittedPatch, {...target, weight: 5});
+  assert.equal(
+    port.statements.at(-1),
+    'update "public"."organizations" set "weight" = "weight" + $1 where ("id" = $2 and "weight" < $3) returning "id", "name", "note", "weight"',
+  );
+  assert.equal(await organizations.incrementIf({id: target.id}, c => c.weight.lt(5), {weight: 1}), undefined);
+  assert.equal((await organizations.findById({id: target.id}))?.weight, 5);
+
+  const undefinedPatchField = await organizations.incrementIf({id: target.id}, c => c.weight.lte(5), {weight: 2}, {note: undefined});
+  assert.deepEqual(undefinedPatchField, {...target, weight: 7});
+  const withPatch = await organizations.incrementIf({id: target.id}, c => c.weight.eq(7), {weight: 1}, {note: "capped"});
+  assert.deepEqual(withPatch, {...target, weight: 8, note: "capped"});
+  assert.equal(
+    port.statements.at(-1),
+    'update "public"."organizations" set "weight" = "weight" + $1, "note" = $2 where ("id" = $3 and "weight" = $4) returning "id", "name", "note", "weight"',
+  );
+
+  const beforeBadIncrement = statementsBefore();
+  await assert.rejects(organizations.incrementIf({id: target.id}, c => c.weight.lt(10), {}), /^Error: No columns to increment\.$/);
+  await assert.rejects(organizations.incrementIf({id: target.id}, c => c.weight.lt(10), {}, {note: "x"}), /^Error: No columns to increment\.$/);
+  await assert.rejects(
+    organizations.incrementIf({id: target.id}, c => c.weight.lt(10), {weight: 1}, {weight: 9}),
+    /^Error: A column cannot be incremented and set together\.$/,
+  );
+  assert.equal(port.statements.length, beforeBadIncrement, "rejected incrementIf calls must not reach PostgreSQL");
+
+  const limit = 5;
+  const attempts = 20;
+  await organizations.update({id: target.id}, {weight: 0, note: null});
+  const concurrentRepos = await Promise.all(Array.from({length: attempts}, async () => {
+    const conn = new pg.Client({connectionString: url});
+    await conn.connect();
+    clients.push(conn);
+    return new Repository<Organization, Organization, Partial<Organization>, Pick<Organization, "id">>(new PgPort(conn), organizationsTable);
+  }));
+  const results = await Promise.all(concurrentRepos.map((repo, index) => (
+    index % 2 === 0
+      ? repo.incrementIf({id: target.id}, c => c.weight.lt(limit), {weight: 1})
+      : repo.incrementIf({id: target.id}, c => c.weight.lt(limit), {weight: 1}, {})
+  )));
+  const updated = results.filter((row): row is Organization => row !== undefined);
+  assert.equal(updated.length, limit, "concurrent incrementIf must stop at the limit");
+  assert.deepEqual(updated.map((row) => row.weight).sort((a, b) => a - b), [1, 2, 3, 4, 5]);
+  assert.equal(results.filter((row) => row === undefined).length, attempts - limit);
+  assert.deepEqual(await organizations.findById({id: target.id}), {...target, weight: limit, note: null});
+  console.log("incrementIf: empty patch, omitted patch, set patch and concurrent limit match");
   console.log("ORM_PG_OK");
 } finally {
   await Promise.all(clients.map((open) => open.end().catch(() => {})));

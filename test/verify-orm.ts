@@ -271,6 +271,10 @@ function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindB
   void repo.deleteMany(undefined);
   void (repo.updateMany(c => c.id.eq("one"), {note: "x"}) satisfies Promise<number>);
   void (repo.deleteMany(c => c.id.eq("one")) satisfies Promise<number>);
+  void (repo.incrementIf(key, c => c.quantity.lt(5), {quantity: 1}) satisfies Promise<Row | undefined>);
+  void (repo.incrementIf(key, c => c.quantity.lt(5), {quantity: 1}, {}) satisfies Promise<Row | undefined>);
+  void (repo.incrementIf(key, c => c.quantity.lt(5), {quantity: 1}, undefined) satisfies Promise<Row | undefined>);
+  void (repo.incrementIf(key, c => c.quantity.lt(5), {quantity: 1}, {note: "used"}) satisfies Promise<Row | undefined>);
   // @ts-expect-error Text search accepts text columns only.
   void repo.findMany({where: table.columns.quantity.contains("1")});
   // @ts-expect-error Text search accepts text columns only.
@@ -489,5 +493,72 @@ function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindB
   await assert.rejects(limited.updateIf({id: 1}, c => c.id.isIn(ids(65_534)), {name: "x"}), over);
   await limited.incrementIf({id: 1}, c => c.id.isIn(ids(65_532)), {count: 1}, {name: "x"});
   await assert.rejects(limited.incrementIf({id: 1}, c => c.id.isIn(ids(65_533)), {count: 1}, {name: "x"}), over);
-  assert.equal(sent, 7, "only statements within 65,535 parameters may reach the database");
+  await limited.incrementIf({id: 1}, c => c.id.isIn(ids(65_533)), {count: 1});
+  await assert.rejects(limited.incrementIf({id: 1}, c => c.id.isIn(ids(65_534)), {count: 1}), over);
+  assert.equal(sent, 8, "only statements within 65,535 parameters may reach the database");
+}
+
+// incrementIf allows omitting or emptying set columns while keeping increment and overlap checks.
+{
+  const expectedSql = 'update "public"."items" set "quantity" = "quantity" + $1 where ("id" = $2 and "quantity" < $3) returning "id", "quantity", "note"';
+  rows = [{id: "one", quantity: 3, note: null}];
+  for (const call of [
+    () => repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, {}),
+    () => repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}),
+    () => repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, undefined),
+    () => repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, {note: undefined}),
+    () => repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, {quantity: undefined}),
+  ]) {
+    assert.deepEqual(await call(), {id: "one", quantity: 3, note: null});
+    assert.equal(sql, expectedSql);
+    assert.deepEqual(parameters, [1, "one", 5]);
+  }
+  rows = [{id: "one", quantity: 3, note: "used"}];
+  assert.deepEqual(
+    await repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, {note: "used"}),
+    {id: "one", quantity: 3, note: "used"},
+  );
+  assert.equal(sql, 'update "public"."items" set "quantity" = "quantity" + $1, "note" = $2 where ("id" = $3 and "quantity" < $4) returning "id", "quantity", "note"');
+  assert.deepEqual(parameters, [1, "used", "one", 5]);
+  rows = [];
+  assert.equal(await repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}), undefined);
+  assert.equal(await repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, {}), undefined);
+  assert.equal(await repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, {note: "used"}), undefined);
+
+  const beforeIncrementGuard = calls;
+  for (const [increments, patch] of [
+    [{}, undefined],
+    [{}, {}],
+    [{}, {note: "used"}],
+    [{quantity: undefined}, {}],
+    [{quantity: undefined}, {note: "used"}],
+  ] as const) {
+    await assert.rejects(
+      repo.incrementIf({id: "one"}, c => c.quantity.lt(5), increments as never, patch as never),
+      /^Error: No columns to increment\.$/,
+    );
+  }
+  await assert.rejects(
+    repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, {quantity: 2}),
+    /^Error: A column cannot be incremented and set together\.$/,
+  );
+  for (const badPatch of [null, [], "x", 1]) {
+    await assert.rejects(
+      repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, badPatch as never),
+      /update input must be an object/,
+    );
+  }
+  for (const badPatch of [{id: "other"}, {unknown: "x"}]) {
+    await assert.rejects(
+      repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: 1}, badPatch as never),
+      /Unknown update column/,
+    );
+  }
+  for (const amount of [0, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    await assert.rejects(
+      repo.incrementIf({id: "one"}, c => c.quantity.lt(5), {quantity: amount}),
+      /Increment amounts must be non-zero safe integers/,
+    );
+  }
+  assert.equal(calls, beforeIncrementGuard, "invalid incrementIf calls must never reach the database");
 }

@@ -683,19 +683,24 @@ export class Repository<
     return this.requireRow(await queryDatabase(this.database, sql, parameters), "increment");
   }
 
+  /**
+   * Atomically increments one or more columns and optionally sets disjoint columns when the row matches.
+   * Returns `undefined` when the row is missing or does not match the condition.
+   * Example: `await ctx.db.organizations.incrementIf({id}, c => c.weight.lt(limit), {weight: 1});`
+   */
   async incrementIf(
     key: PrimaryKey,
     condition: Filter | ((columns: TableDefinition<Row>["columns"]) => Filter),
     columns: IncrementValues<Update>,
-    patch: Update,
+    patch?: Update,
   ): Promise<Row | undefined> {
     const incrementRecord = inputRecord(columns, "increment");
-    const updateRecord = inputRecord(patch, "update");
+    const updateRecord = patch === undefined ? {} : inputRecord(patch, "update");
     assertKnownInputColumns(incrementRecord, this.table.updateColumns, "increment");
     assertKnownInputColumns(updateRecord, this.table.updateColumns, "update");
     const incrementKeys = this.table.updateColumns.filter((column) => Object.hasOwn(incrementRecord, column) && incrementRecord[column] !== undefined);
     const updateKeys = this.table.updateColumns.filter((column) => Object.hasOwn(updateRecord, column) && updateRecord[column] !== undefined);
-    if (incrementKeys.length === 0 || updateKeys.length === 0) throw new Error("Increment updates require both increment and set columns.");
+    if (incrementKeys.length === 0) throw new Error("No columns to increment.");
     if (incrementKeys.some((column) => updateKeys.includes(column))) throw new Error("A column cannot be incremented and set together.");
     const parameters: unknown[] = [];
     const assignments = incrementKeys.map((column) => {
