@@ -176,7 +176,7 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 	}
 	auth := contract.Auth{Core: true, MFA: true, Methods: []string{contract.AuthMethodDevice, contract.AuthMethodEmailPassword}}
 	for _, database := range []string{runtimeConnection, connection} {
-		schema := contract.DatabaseSchema{}
+		schema := contract.Database{}.Schema
 		plan, err := postgresql.PlanWithAuth(t.Context(), database, schema, auth)
 		if err != nil {
 			t.Fatal(err)
@@ -199,7 +199,7 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 	if err := legacy.QueryRow(t.Context(), `SELECT authenticated_at IS NULL FROM app_auth_device_requests WHERE device_code_hash='fixture-device'`).Scan(&preservedDevice); err != nil || !preservedDevice {
 		t.Fatal("existing device confirmation time did not remain unknown")
 	}
-	if replay, err := postgresql.PlanWithAuth(t.Context(), runtimeConnection, contract.DatabaseSchema{}, auth); err != nil || replay.Changed {
+	if replay, err := postgresql.PlanWithAuth(t.Context(), runtimeConnection, contract.Database{}.Schema, auth); err != nil || replay.Changed {
 		t.Fatalf("authentication-time migration did not converge: %v", err)
 	}
 	oauthURL := *runtimeURL
@@ -275,11 +275,11 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 		oauthConnection: {Core: true, Methods: []string{
 			contract.AuthMethodEmailPassword, contract.AuthMethodGitHub, contract.AuthMethodGoogle}},
 	} {
-		plan, err := postgresql.PlanWithAuth(t.Context(), database, contract.DatabaseSchema{}, auth)
+		plan, err := postgresql.PlanWithAuth(t.Context(), database, contract.Database{}.Schema, auth)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if result, err := postgresql.ApplyWithAuth(t.Context(), database, contract.DatabaseSchema{}, plan.Digest, auth); err != nil || !result.Applied {
+		if result, err := postgresql.ApplyWithAuth(t.Context(), database, contract.Database{}.Schema, plan.Digest, auth); err != nil || !result.Applied {
 			t.Fatalf("provider sign-in migration was not applied: %v", err)
 		}
 	}
