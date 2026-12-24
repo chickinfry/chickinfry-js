@@ -164,13 +164,14 @@ class Peer {
   static OPEN = 1;
   static sockets: Peer[] = [];
   static openingGap = false;
+  static stalled = false;
   readyState = 1;
   onopen: (() => void) | null = null;
   onmessage: ((event: {data: string}) => void) | null = null;
   onclose: (() => void) | null = null;
   onerror: (() => void) | null = null;
   frames: Record<string, any>[] = [];
-  constructor(_url: string) { Peer.sockets.push(this); queueMicrotask(() => this.onopen?.()); }
+  constructor(_url: string) { Peer.sockets.push(this); queueMicrotask(() => { if (!Peer.stalled) this.onopen?.(); }); }
   send(text: string) {
     const frame = JSON.parse(text);
     this.frames.push(frame);
@@ -465,3 +466,43 @@ await test("bounded overflow becomes a new gap instead of delivering a partial q
   current.confirm(); current.event(cursorC, previous);
   assert.equal((await next).value.payload, cursorC);
 }));
+
+// Unsubscribing must leave nothing that keeps the process alive. The mocked timers
+// above drop whatever is still pending when they reset, so this part uses real ones.
+const pendingTimers = () => process.getActiveResourcesInfo().filter(type => type === "Timeout").length;
+const leftBehind: Record<string, () => Promise<void>> = {
+  "a ready subscription": async () => {},
+  "a subscription waiting to reconnect": async () => { Peer.sockets.at(-1)!.close(); await flush(); },
+  "a subscription whose reconnection has not opened": async () => {
+    Peer.stalled = true;
+    Peer.sockets.at(-1)!.close();
+    while (Peer.sockets.length === 1) await new Promise(resolve => setImmediate(resolve));
+  },
+};
+for (const [state, reach] of Object.entries(leftBehind)) await test(`unsubscribing ${state} leaves no timer behind`, async () => {
+  Reflect.set(globalThis, "WebSocket", Peer);
+  let subscription: Awaited<ReturnType<typeof subscribe>> | undefined;
+  try {
+    Peer.sockets = [];
+    Peer.stalled = false;
+    const before = pendingTimers();
+    // Renewal is scheduled 30 seconds out, so a timer left behind also ends a failing run.
+    const dueAt = Date.now() + 90_000;
+    const pending = subscribe({
+      invoke: async () => ({ticket, endpoint: address, channel: "news"}),
+      sessionRenewal: () => ({dueAt: () => dueAt, renew: async () => {}}),
+    });
+    await flush();
+    Peer.sockets.at(-1)!.confirm();
+    subscription = await pending;
+    await reach();
+    assert.ok(pendingTimers() > before, "The subscription had no timer to clear.");
+    await subscription.unsubscribe();
+    await flush();
+    assert.equal(pendingTimers(), before);
+  } finally {
+    Peer.stalled = false;
+    Reflect.set(globalThis, "WebSocket", original);
+    await subscription?.unsubscribe();
+  }
+});

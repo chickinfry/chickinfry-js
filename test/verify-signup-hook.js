@@ -44,6 +44,48 @@ function fixture(t, creating, query = async () => [], attempting, batched = fals
   return {run: () => auth.creating(port, user), attempt: id => auth.signupAttempting(port, id), calls, logs};
 }
 
+// Each of these arms a budget timer and must clear it once its work is done. One left
+// behind delivers the result all the same and then keeps a Node.js process alive.
+// These run first, so that no earlier test has a timer that could end meanwhile.
+const pendingTimers = () => process.getActiveResourcesInfo().filter(type => type === "Timeout").length;
+// Each of them also records, during the work, that a timer was armed: with none there is nothing to leave behind.
+
+test("a finished signup check leaves no timer behind", async () => {
+  const armed = [];
+  let before;
+  const auth = new Auth({}, [], Date.now, {checkSignup: async () => { armed.push(pendingTimers() > before); }});
+  before = pendingTimers();
+  await auth.checkSignup(user.email);
+  assert.deepEqual(armed, [true]);
+  assert.equal(pendingTimers(), before);
+});
+
+test("a finished signup hook on the transaction lease leaves no timer behind", async t => {
+  const armed = [];
+  let before;
+  const {run, logs} = fixture(t, async () => { armed.push(pendingTimers() > before); });
+  before = pendingTimers();
+  await run();
+  assert.deepEqual(armed, [true]);
+  assert.equal(pendingTimers(), before);
+  assert.deepEqual(logs, []);
+});
+
+test("a finished cleanup pass leaves no timer behind", async t => {
+  const logs = t.mock.method(console, "error", () => {}), scheduled = [];
+  const armed = [];
+  let closed = 0, before;
+  const port = {async query() { return []; }, transaction() { throw new Error("Unexpected transaction."); }, async close() { closed++; }};
+  const createPort = () => { armed.push(pendingTimers() > before); return port; };
+  const auth = new Auth(port, [], Date.now, {}, {}, {waitUntil: work => { scheduled.push(work); }, createPort});
+  before = pendingTimers();
+  auth.scheduleCleanup();
+  await Promise.all(scheduled);
+  assert.deepEqual(armed, [true]);
+  assert.equal(pendingTimers(), before);
+  assert.deepEqual([scheduled.length, closed, logs.mock.callCount()], [1, 1, 0]);
+});
+
 test("signup hook deadline invalidates queued and retained statements", async t => {
   t.mock.timers.enable({apis: ["setTimeout"]});
   /** Flush Node 22 timer warnings before capturing structured hook logs. */
