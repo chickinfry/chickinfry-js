@@ -272,6 +272,7 @@ test("oauth email code locks after five wrong attempts and rejects the valid cod
   assert.equal(mails.length,1);
   const valid = mails[0].text.match(/(\d{3}) (\d{3})/); assert.ok(valid); const validCode = valid[1]+valid[2];
   const wrong = validCode === "000000" ? "111111" : "000000";
+  await rejectsWith(auth.verifyOAuthEmail(cb.attempt, " \n", "browser"), "invalid_code");
   for (let i=0;i<5;i++) {
     await assert.rejects(auth.verifyOAuthEmail(cb.attempt, wrong, "browser"), (e)=>e.code==="invalid_code");
   }
@@ -401,7 +402,7 @@ test("oauth email transport mismatch rejects before user creation", {skip: !url}
   await assert.rejects(auth.verifyOAuthEmail(cb.attempt, code, "native", "", clientVerifier), (e)=>e.code==="invalid_code");
   const {hashToken} = await import("../dist/auth/core/crypto.js");
   const attemptRow = await auth["db"].flowStateByHash(hashToken(cb.attempt)); assert.ok(attemptRow, "attempt must remain usable after transport mismatch");
-  const tokens = await auth.verifyOAuthEmail(cb.attempt, code, "browser"); assert.ok(tokens.credential);
+  const tokens = await auth.verifyOAuthEmail(cb.attempt, ` \n${code}\t`, "browser"); assert.ok(tokens.credential);
 });
 test("oauth unlink honors oauth.passwordMethodEnabled policy", {skip: !url}, async (t)=>{
   const {createPostgresPort} = await import("../internal/database/dist/postgres.js");

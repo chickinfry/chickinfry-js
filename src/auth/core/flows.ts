@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { hashPassword, verifyPassword, randomToken, hashToken, randomCode, hashCode, verifyCode, randomCodeFrom } from "./crypto.js";
 import { sessionPolicy, sessionExpiry, sessionState, cookieMaxAge, accessLifetimeMillis, normalizeEmail, validatePassword, nextRateLimit,
-  emailPolicy, signupPolicy, emailSigninAllowed, mailRateKeys, actionTokenExpiry, devicePolicy, normalizeUserCode, deviceName, deviceVerificationUri, type SessionPolicy } from "./rules.js";
+  emailPolicy, signupPolicy, emailSigninAllowed, mailRateKeys, actionTokenExpiry, devicePolicy, normalizeUserCode, deviceName, pastedValue, deviceVerificationUri, type SessionPolicy } from "./rules.js";
 import { AuthError } from "./errors.js";
 import type { Store, AppAuthUsersRow, AppAuthInvitesRow, AppAuthSessionsRow, AppAuthRefreshTokensRow, AppAuthRateLimitsRow, AppAuthSignupRequestsRow,
   AppAuthDeviceRequestsRow, SessionFacts, SessionKey, SessionUser } from "./store.js";
@@ -205,8 +205,9 @@ export class Flows {
   }
 
   async prepareAction(token: string, kind: ActionTokenKind) {
-    if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw invalidActionToken();
-    const row = await this.db.actionByToken(hashToken(token), kind);
+    const pasted = pastedValue(token);
+    if (!/^[A-Za-z0-9_-]{43}$/.test(pasted)) throw invalidActionToken();
+    const row = await this.db.actionByToken(hashToken(pasted), kind);
     if (!row) throw invalidActionToken();
     return row;
   }

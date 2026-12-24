@@ -1046,4 +1046,47 @@ test("two-step email authentication preserves privacy and atomic state on Postgr
       assert.equal(mail.length, before + sent);
     }
   });
+
+  await t.test("mail codes and reset links copied with surrounding whitespace verify while blank input is refused", async () => {
+    // Mail budgets are shared across this whole case, so it runs last and starts from a fresh window.
+    clock += 3600001;
+    const address = fresh();
+    await signup(address);
+    const {attempt, code} = await latest();
+    for (const blank of ["", " ", "\t\n\r ", "\u00a0\u2028"]) await invalid(auth.verifyEmail({attempt}, blank));
+    // A blank value fails the format check before it can spend one of the five attempts.
+    assert.equal((await pending(address)).attempts, 0);
+    const verified = await auth.verifyEmail({attempt}, `\n \t${code} \r\n`);
+    assert.equal(verified.emailVerified, true);
+    assert.equal((await auth.signin(address, password)).emailVerified, true);
+
+    const plain = fresh();
+    await signup(plain);
+    assert.equal((await verify(await latest())).emailVerified, true);
+    assert.equal((await auth.signin(plain, password)).emailVerified, true);
+
+    const legacy = new Auth(port, [], now), member = fresh();
+    await legacy.signup(member, password);
+    for (const blank of ["", " \n"]) await invalid(auth.verifyEmail(member, blank));
+    clock += 3600001;
+    // A registered address receives its first code from a sign-in attempt.
+    await rejected(auth.signin(member, password), "email_not_verified", 403);
+    const sent = await latest();
+    assert.equal(sent.email, member);
+    await invalid(callBrowser(auth, "auth.verify_email", {email: member, code: " \n"}));
+    assert.equal((await users(member))[0].emailVerifiedAt, null);
+    const {result, headers} = await callBrowser(auth, "auth.verify_email", {email: member, code: ` \n${sent.code}\t`});
+    assert.equal(result.email_verified, true);
+    assert.equal(headers.has("set-cookie"), true);
+    assert.equal((await auth.signin(member, password)).emailVerified, true);
+
+    clock += 3600001;
+    await auth.requestPasswordReset(address);
+    const token = await latest();
+    assert.equal(mail.at(-1).kind, "password_reset");
+    for (const blank of ["", " \n"]) await invalidToken(auth.resetPassword(blank, replacement));
+    await auth.resetPassword(`\n${token} \t`, replacement);
+    await invalidToken(auth.resetPassword(token, replacement));
+    assert.ok((await auth.signin(address, replacement)).accessToken);
+  });
 });

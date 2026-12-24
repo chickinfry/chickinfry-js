@@ -4,7 +4,7 @@ import { createStore, encodeTimestampValue, cleanupBudgetMillis, type DatabasePo
 import type { Store } from "./core/store.js";
 import { Flows } from "./core/flows.js";
 import { AuthError } from "./core/errors.js";
-import { normalizeEmail, validateToken, cleanupCandidates, cleanupPage, emailPolicy, signupPolicy, emailLinkBase, renderAuthMail, type SessionPolicy } from "./core/rules.js";
+import { normalizeEmail, validateToken, cleanupCandidates, cleanupPage, emailPolicy, signupPolicy, emailLinkBase, renderAuthMail, pastedValue, type SessionPolicy } from "./core/rules.js";
 import { coreVersion } from "./core/version.js";
 import { resolveSignupRateLimit } from "./signup-rate-limit.js";
 import { resolveAbuseLimits } from "./abuse-limits.js";
@@ -199,7 +199,7 @@ export class Auth {
     } else if (typeof attempt !== "string" || !uuidPattern.test(attempt) || Object.keys(target).some(key => key !== "attempt")) {
       throw new AuthError(emailPolicy.invalidCode, 400);
     }
-    if (typeof code !== "string" || !/^[0-9]{6}$/.test(code)) throw new AuthError(emailPolicy.invalidCode, 400);
+    if (!/^[0-9]{6}$/.test(code = pastedValue(code))) throw new AuthError(emailPolicy.invalidCode, 400);
     const signup = attempt !== undefined && this.options.email?.verification === "required" ? await this.db.signup(attempt) : undefined;
     if (attempt !== undefined && !signup) throw new AuthError(emailPolicy.invalidCode, 400);
     let created: AuthUser | undefined;
@@ -473,7 +473,7 @@ export class Auth {
   async verifyOAuthEmail(attempt: string, code: string, transport: "browser", previousCredential: string, codeVerifier?: string): Promise<BrowserSession>;
   async verifyOAuthEmail(attempt: string, code: string, transport: SessionTransport = "native", previousCredential = "", codeVerifier?: string): Promise<Tokens | BrowserSession> {
     const pendingRow = await this.db.flowStateByHash(oauthHashToken(attempt));
-    if (!pendingRow || pendingRow.kind !== "oauth_email" || Date.parse(pendingRow.expiresAt) <= this.now() || !/^[0-9]{6}$/.test(code ?? "")) throw new AuthError("invalid_code", 400);
+    if (!pendingRow || pendingRow.kind !== "oauth_email" || Date.parse(pendingRow.expiresAt) <= this.now() || !/^[0-9]{6}$/.test(code = pastedValue(code))) throw new AuthError("invalid_code", 400);
     // Lock the attempt row first inside one transaction so resend and verify cannot deadlock or race.
     let created: AuthUser | undefined;
     let outcome!: {exchangeCode: string; redirectTo: string | null; userId: string};

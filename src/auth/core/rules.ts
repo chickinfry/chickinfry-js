@@ -55,6 +55,11 @@ export function normalizeUserCode(value: string): string {
   return compact.slice(0, 4) + "-" + compact.slice(4);
 }
 
+/** People copy mail codes and links by hand, so whitespace around the pasted value is removed before the format check. */
+export function pastedValue(value: unknown): string {
+  return typeof value === "string" ? value.trim() : "";
+}
+
 export function deviceName(value: unknown): string | null {
   if (value === undefined) return null;
   if (typeof value !== "string") throw new AuthError("invalid_input", 400);
