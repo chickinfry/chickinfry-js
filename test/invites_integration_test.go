@@ -47,8 +47,6 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 		return strings.TrimSpace(string(out))
 	}
 	container := "chik-invites-" + strconv.FormatInt(time.Now().UnixNano(), 10)
-	run("docker", "run", "--rm", "-d", "--name", container, "-e", "POSTGRES_HOST_AUTH_METHOD=scram-sha-256", "-e", "POSTGRES_PASSWORD=disposable",
-		"-e", "POSTGRES_USER=chik", "-e", "POSTGRES_DB=chik", "-p", "127.0.0.1::5432", "postgres:17-alpine")
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
@@ -56,16 +54,45 @@ func TestInvitationsWithPostgreSQL(t *testing.T) {
 			t.Errorf("container cleanup failed: %v\n%s", err, out)
 		}
 	})
-	connection := "postgresql://chik:disposable@" + run("docker", "port", container, "5432/tcp") + "/chik?sslmode=disable"
-	deadline := time.Now().Add(30 * time.Second)
-	for postgresql.Probe(t.Context(), connection) != nil {
-		if time.Now().After(deadline) {
-			t.Fatal("disposable PostgreSQL did not become ready")
+	// No --rm: a container that stops during startup has to keep its exit code and logs.
+	run("docker", "run", "-d", "--name", container, "-e", "POSTGRES_HOST_AUTH_METHOD=scram-sha-256", "-e", "POSTGRES_PASSWORD=disposable",
+		"-e", "POSTGRES_USER=chik", "-e", "POSTGRES_DB=chik", "-p", "127.0.0.1::5432", "postgres:17-alpine")
+	// Starting the database is not what this test checks, so it has a limit of its own.
+	const startupLimit = 2 * time.Minute
+	startup, cancelStartup := context.WithTimeout(t.Context(), startupLimit)
+	defer cancelStartup()
+	failStartup := func(reason string) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		logs, err := exec.CommandContext(ctx, "docker", "logs", "--tail", "40", container).CombinedOutput()
+		if err != nil {
+			logs = []byte("unavailable: " + err.Error())
+		}
+		t.Fatalf("disposable PostgreSQL %s; last log lines:\n%s", reason, strings.ReplaceAll(string(logs), "disposable", "[redacted]"))
+	}
+	var connection string
+	for {
+		state, err := exec.CommandContext(startup, "docker", "inspect", "-f", "{{.State.Status}} {{.State.ExitCode}}", container).Output()
+		switch status, exitCode, _ := strings.Cut(strings.TrimSpace(string(state)), " "); {
+		case startup.Err() != nil:
+		case err != nil:
+			failStartup("could not be inspected: " + err.Error())
+		case status != "running":
+			failStartup("stopped during startup (" + status + ", exit code " + exitCode + ")")
+		default:
+			// The published port can be missing for a moment; the next round looks again.
+			if address, err := exec.CommandContext(startup, "docker", "port", container, "5432/tcp").Output(); err == nil {
+				connection = "postgresql://chik:disposable@" + strings.TrimSpace(string(address)) + "/chik?sslmode=disable"
+			}
+		}
+		if connection != "" && postgresql.Probe(startup, connection) == nil {
+			break
 		}
 		select {
 		case <-time.After(100 * time.Millisecond):
-		case <-t.Context().Done():
-			t.Fatal(t.Context().Err())
+		case <-startup.Done():
+			failStartup("did not become ready within " + startupLimit.String())
 		}
 	}
 	cert, key := filepath.Join(t.TempDir(), "cert.pem"), filepath.Join(t.TempDir(), "key.pem")

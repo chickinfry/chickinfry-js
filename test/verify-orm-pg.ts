@@ -3,6 +3,7 @@ import {spawnSync} from "node:child_process";
 import {createRequire} from "node:module";
 import {Repository, and, defineTable, not, or} from "../src/orm.js";
 import type {DatabasePort, Filter, Order} from "../src/orm.js";
+import {waitForPostgres} from "./postgres-startup.js";
 
 // Runs the findFirst, text search and bulk change behavior against a real PostgreSQL 17.
 // Needs Docker and the pg driver from internal/database; starts one throwaway container and
@@ -11,7 +12,7 @@ import type {DatabasePort, Filter, Order} from "../src/orm.js";
 // runs in chickinfry-go, so both runtimes are checked against one set of results.
 // eslint-disable-next-line @typescript-eslint/no-require-imports
 const pg = createRequire(new URL("../internal/database/package.json", import.meta.url))("pg") as {
-  Client: new (options: {connectionString: string}) => PgClient;
+  Client: new (options: {connectionString: string; connectionTimeoutMillis?: number}) => PgClient;
 };
 interface PgClient {
   query(text: string, values?: readonly unknown[]): Promise<{rows: Record<string, unknown>[]}>;
@@ -154,24 +155,23 @@ function docker(args: string[]): string {
   return result.stdout;
 }
 
-docker(["run", "-d", "--rm", "--name", container, "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=disposable",
-  "-p", "127.0.0.1::5432", "postgres:17-alpine"]);
 const clients: InstanceType<typeof pg.Client>[] = [];
 try {
-  const address = docker(["port", container, "5432/tcp"]).trim();
-  const url = "postgresql://postgres:disposable@" + address + "/postgres?sslmode=disable";
-  let client: InstanceType<typeof pg.Client> | undefined;
-  for (let attempt = 0; ; attempt += 1) {
+  docker(["run", "-d", "--name", container, "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=disposable",
+    "-p", "127.0.0.1::5432", "postgres:17-alpine"]);
+  let url = "";
+  let client!: InstanceType<typeof pg.Client>;
+  await waitForPostgres(container, "disposable", async (timeoutMillis) => {
     try {
-      client = new pg.Client({connectionString: url});
+      url = "postgresql://postgres:disposable@" + docker(["port", container, "5432/tcp"]).trim() + "/postgres?sslmode=disable";
+      client = new pg.Client({connectionString: url, connectionTimeoutMillis: timeoutMillis});
       await client.connect();
-      break;
-    } catch (error) {
+      return true;
+    } catch {
       await client?.end().catch(() => {});
-      if (attempt > 60) throw error;
-      await new Promise((resolve) => setTimeout(resolve, 500));
+      return false;
     }
-  }
+  });
   clients.push(client);
   console.log((await client.query("select version()")).rows[0]!.version);
 

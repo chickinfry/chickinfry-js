@@ -2,6 +2,7 @@ import {strict as assert} from "node:assert";
 import {spawnSync} from "node:child_process";
 import {Repository, and, defineTable, or} from "../src/orm.js";
 import type {DatabasePort, Filter, GeneratedColumn} from "../src/orm.js";
+import {waitForPostgres} from "./postgres-startup.js";
 
 // Needs Docker with a local postgres:17-alpine image. Starts one throwaway container and
 // removes it. Build with esbuild --bundle --platform=node --format=esm, then run with node.
@@ -78,16 +79,12 @@ if (spawnSync("docker", ["info"], {encoding: "utf8"}).status !== 0) {
 const psql = (sql: string) => docker(["exec", "-i", name, "psql", "-U", "postgres", "-At", "-v", "ON_ERROR_STOP=1"], sql);
 const lines = (sql: string) => psql(sql).split("\n").filter((line) => line !== "");
 
-docker(["run", "-d", "--rm", "--name", name, "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=keyset", "postgres:17-alpine"]);
 try {
+  docker(["run", "-d", "--name", name, "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=keyset", "postgres:17-alpine"]);
   // While it initializes, the image runs a temporary server that listens on the Unix socket
   // only, then stops it. A check over TCP passes only once the final server accepts connections.
-  for (let attempt = 0; ; attempt += 1) {
-    const ready = spawnSync("docker", ["exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], {encoding: "utf8"});
-    if (ready.status === 0) break;
-    if (attempt > 60) throw new Error("postgres did not start");
-    spawnSync("sleep", ["0.5"]);
-  }
+  await waitForPostgres(name, "keyset", (timeout) =>
+    spawnSync("docker", ["exec", name, "pg_isready", "-h", "127.0.0.1", "-U", "postgres"], {timeout}).status === 0);
   console.log(psql("select version()").trim());
 
   // Ties on the first two columns and NULLs in every sorted column.
