@@ -431,10 +431,43 @@ test("signup hook deadlines isolate PostgreSQL transactions and reused connectio
     assert.equal((await port.query(`select id from "${table}" where id = $1`, [subject])).length, 0);
   };
 
+  const observeTransaction = (base, query) => ({
+    ...base,
+    transaction: work => base.transaction(tx => work({...tx, query: (sql, args) => query(tx.query, sql, args)})),
+  });
+  const observeHookOpening = (base, opening, delaySeconds = 0) => observeTransaction(base, async (query, sql, args) => {
+    if (kind({sql}) === "opening") {
+      // The hook budget is already running when the runtime reads transaction state before entering the callback.
+      opening.resolve(performance.now());
+      if (delaySeconds) await query("select pg_sleep($1)", [delaySeconds]);
+    }
+    return query(sql, args);
+  });
+  const startOfBudget = async (attempt, opening, entered = opening) => {
+    const started = await Promise.race([Promise.all([opening.promise, entered.promise]).then(([start]) => start), attempt]);
+    assert.notEqual(started, undefined, "signup failed before reaching the timed hook");
+    return started;
+  };
+  const recordStatement = (base, target, outcomes) => observeTransaction(base, async (query, sql, args) => {
+    if (sql !== target) return query(sql, args);
+    const index = outcomes.push(undefined) - 1;
+    try {
+      const rows = await query(sql, args);
+      outcomes[index] = "completed";
+      return rows;
+    } catch (error) {
+      outcomes[index] = error.code;
+      throw error;
+    }
+  });
+  const backend = async () => (await port.query("select pg_backend_pid() as pid", []))[0].pid;
+  const originalBackend = await backend();
+
   await t.test("six-second hook rolls back writes while another email succeeds", async () => {
-    const subject = randomUUID(), entered = Promise.withResolvers(), finished = Promise.withResolvers();
-    const slow = new Auth(port, [provider], Date.now, {async creating(tx) {
-      entered.resolve(performance.now());
+    const subject = randomUUID(), opening = Promise.withResolvers(), entered = Promise.withResolvers();
+    const finished = Promise.withResolvers();
+    const slow = new Auth(observeHookOpening(port, opening, 1), [provider], Date.now, {async creating(tx) {
+      entered.resolve();
       await tx.query(`insert into "${table}" values ($1)`, [subject]);
       await delay(6_000);
       try {
@@ -442,14 +475,16 @@ test("signup hook deadlines isolate PostgreSQL transactions and reused connectio
         finished.resolve();
       } catch (error) { finished.reject(error); }
     }});
-    const rejection = failed(slow.signup(`${subject}@example.test`, randomUUID())).then(() => performance.now());
-    const started = await entered.promise;
+    const attempt = failed(slow.signup(`${subject}@example.test`, randomUUID()));
+    const started = await startOfBudget(attempt, opening, entered);
+    const rejection = attempt.then(() => performance.now());
     const concurrentStarted = performance.now();
     const concurrent = await parallel.signup(`${randomUUID()}@example.test`, randomUUID());
     assert.ok(performance.now() - concurrentStarted < 5_000);
     assert.equal((await parallel.session(concurrent.accessToken)).id, concurrent.userId);
     const elapsed = (await rejection) - started;
-    assert.ok(elapsed >= 4_500 && elapsed < 8_000);
+    assert.ok(elapsed >= 4_500 && elapsed < 8_000, String(elapsed));
+    assert.equal(await backend(), originalBackend);
     await absent(subject);
     const email = `${randomUUID()}@example.test`, password = randomUUID();
     const continued = await normal.signup(email, password);
@@ -495,22 +530,35 @@ test("signup hook deadlines isolate PostgreSQL transactions and reused connectio
 
   await t.test("late SQL and lock waits use the remaining hook budget", async () => {
     for (const locked of [false, true]) {
-      const subject = randomUUID(), release = Promise.withResolvers(), ready = Promise.withResolvers();
+      const subject = randomUUID(), opening = Promise.withResolvers();
+      const release = Promise.withResolvers(), ready = Promise.withResolvers();
       const held = locked ? other.transaction(async tx => {
         await tx.query(`lock table "${table}" in access exclusive mode`, []);
         ready.resolve();
         await release.promise;
       }) : Promise.resolve();
-      if (locked) await ready.promise;
-      const runtime = new Auth(port, [provider], Date.now, {async creating(tx) {
+      const lateSql = locked ? `insert into "${table}" values ($1)` : "select pg_sleep(6)";
+      const outcomes = [];
+      const observed = recordStatement(port, lateSql, outcomes);
+      const runtime = new Auth(observeHookOpening(observed, opening, 1), [provider], Date.now, {async creating(tx) {
         if (!locked) await tx.query(`insert into "${table}" values ($1)`, [subject]);
-        await delay(4_000);
-        await tx.query(locked ? `insert into "${table}" values ($1)` : "select pg_sleep(6)", locked ? [subject] : []);
+        const elapsed = performance.now() - await opening.promise;
+        await delay(Math.max(0, 4_000 - elapsed));
+        await tx.query(lateSql, locked ? [subject] : []);
       }});
-      const started = performance.now();
-      try { await failed(signup(runtime, subject)); }
-      finally { release.resolve(); await held; }
-      assert.ok(performance.now() - started < 6_000);
+      let elapsed;
+      try {
+        if (locked) await Promise.race([ready.promise, held]);
+        const attempt = failed(signup(runtime, subject));
+        const started = await startOfBudget(attempt, opening);
+        elapsed = await attempt.then(() => performance.now() - started);
+      } finally { release.resolve(); await held; }
+      t.diagnostic(`${locked ? "lock wait" : "late SQL"}: ${Math.round(elapsed)}ms, PostgreSQL ${outcomes.join(", ")}`);
+      assert.ok(elapsed < 6_000, String(elapsed));
+      assert.equal(outcomes.length, 1);
+      // The lock and statement timeouts are equal, so either PostgreSQL timeout can fire first.
+      assert.ok((locked ? ["55P03", "57014"] : ["57014"]).includes(outcomes[0]), String(outcomes[0]));
+      assert.equal(await backend(), originalBackend);
       await absent(subject);
       const result = await signup(normal);
       assert.equal((await normal.session(result.accessToken)).id, result.userId);
@@ -549,20 +597,24 @@ test("signup hook deadlines isolate PostgreSQL transactions and reused connectio
     });
 
     await t.test(`slow hook batch ends at the budget and frees the signup row through a host that ${batches} statement batches`, async () => {
-      const email = `${randomUUID()}@example.test`, entered = Promise.withResolvers();
-      const runtime = new Auth(hosted(port, batches), [provider], Date.now, {async creating(tx) {
+      const email = `${randomUUID()}@example.test`, opening = Promise.withResolvers(), entered = Promise.withResolvers();
+      const sql = "select pg_sleep(3)", outcomes = [];
+      const observed = recordStatement(port, sql, outcomes);
+      const runtime = new Auth(hosted(observeHookOpening(observed, opening, 1), batches), [provider], Date.now, {async creating(tx) {
         entered.resolve();
-        await tx.batch(Array.from({length: 4}, () => ({sql: "select pg_sleep(4)"})));
+        await tx.batch(Array.from({length: 4}, () => ({sql})));
       }});
-      const started = performance.now();
-      const rejection = failed(runtime.signup(email, randomUUID())).then(() => performance.now() - started);
-      await entered.promise;
+      const attempt = failed(runtime.signup(email, randomUUID()));
+      const started = await startOfBudget(attempt, opening, entered);
+      const rejection = attempt.then(() => performance.now() - started);
       // The same email waits on the unique index for as long as the failed signup holds its row.
       const rival = parallel.signup(email, randomUUID()).then(result => ({result, elapsed: performance.now() - started}));
       const [elapsed, waited] = await Promise.all([rejection, rival]);
       t.diagnostic(`host that ${batches} batches: failed after ${Math.round(elapsed)}ms, row free after ${Math.round(waited.elapsed)}ms`);
       assert.ok(elapsed >= 4_500 && elapsed < 6_500, String(elapsed));
       assert.ok(waited.elapsed >= 4_500 && waited.elapsed < 6_500, String(waited.elapsed));
+      assert.deepEqual(outcomes, ["completed", "57014"]);
+      assert.equal(await backend(), originalBackend);
       assert.equal((await normal.session(waited.result.accessToken)).id, waited.result.userId);
     });
   }
