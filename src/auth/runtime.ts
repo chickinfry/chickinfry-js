@@ -285,6 +285,24 @@ export class Auth {
     return emailPolicy.accepted;
   }
 
+  /**
+   * Ends every browser and native session of a user, with their refresh tokens, and cancels the device sign-ins
+   * the user approved that have not been exchanged. It is for the application server, which decides who may ask,
+   * and no request operation reaches it. Pass the handle of an open transaction to save or roll back the
+   * revocation together with the application's own change, such as a suspension. An unknown user is `not_found`.
+   */
+  async revokeUserSessions(userId: string, transaction?: DatabasePort): Promise<void> {
+    if (typeof userId !== "string" || !uuidPattern.test(userId)) throw new AuthError("invalid_input", 400);
+    const revoke = (port: DatabasePort) => this.flows.commitSessionRevocation(createStore(port), userId);
+    if (transaction === undefined) return this.port.transaction(revoke);
+    // Outside a transaction each statement commits alone, and an exchange could run between ending the sessions
+    // and cancelling the approvals. Only there do two statements report different transactions.
+    // The reports differ by the server clock, so a stepped clock or a port that repeats one answer would pass.
+    const state = async () => transactionState((await transaction.query(transactionStateSql, []))[0]);
+    if (await state() !== await state()) throw new Error("revokeUserSessions needs the handle of an open transaction.");
+    await revoke(transaction);
+  }
+
   private sendMail(pending: PendingAuthMail | undefined): boolean {
     if (!pending) return false;
     const {mailer, sendMailTemplate} = this.options;
@@ -960,8 +978,21 @@ export class Auth {
       return tokens;
     } catch (error) {
       // Stored after the rollback, which discards what the refusing hook wrote.
-      if (refused) await this.flows.refuseDeviceExchange(candidate);
+      if (refused) await this.storeRefusal(candidate);
       throw error;
+    }
+  }
+
+  private async storeRefusal(candidate: Parameters<Flows["refuseDeviceExchange"]>[0]): Promise<void> {
+    try {
+      await this.flows.refuseDeviceExchange(candidate);
+    } catch (error) {
+      // The request stays approved, so a later poll asks the hook again. Only the code is logged: a database
+      // message can carry connection details.
+      const code = (error as {code?: unknown} | null)?.code;
+      const shown = typeof code === "string" && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : undefined;
+      try { console.error(JSON.stringify({cause: "device_refusal_not_stored", code: shown})); } catch {}
+      throw new AuthError(devicePolicy.checkFailedCode, 500);
     }
   }
 

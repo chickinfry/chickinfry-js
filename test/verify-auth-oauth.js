@@ -942,3 +942,48 @@ test("oauth merge works where device authorization and MFA were never installed"
   assert.equal(merged.userId, account.userId);
   await rejectsWith(owner.auth.session(account.accessToken), "invalid_token");
 });
+test("revocation and password reset work where device authorization was never installed", {skip: !process.env.CHIK_TEST_OAUTH_DATABASE_URL}, async t => {
+  const port = await openPort(t, process.env.CHIK_TEST_OAUTH_DATABASE_URL);
+  assert.deepEqual(await port.query("select to_regclass('public.app_auth_device_requests') as found"), [{found: null}]);
+  const mails = [], email = "no-device-" + randomUUID() + "@example.test";
+  const {auth} = await oauthClient(t, port, {provider: "github", email}, {
+    options: {emailLinkBase: "https://app.example.test", mailer: {send: async mail => { mails.push(mail); }}}});
+  const first = await auth.signup(email, "correct-horse-123");
+  await auth.revokeUserSessions(first.userId);
+  await rejectsWith(auth.session(first.accessToken), "invalid_token");
+  const second = await auth.signin(email, "correct-horse-123");
+  await port.transaction(tx => auth.revokeUserSessions(second.userId, tx));
+  await rejectsWith(auth.refresh(second.refreshToken), "session_revoked");
+  const third = await auth.signin(email, "correct-horse-123");
+  const reset = await resetByMail(auth, mails, email, "owner-horse-456");
+  await rejectsWith(auth.session(third.accessToken), "invalid_token");
+  assert.equal((await auth.session(reset.accessToken)).id, first.userId);
+});
+test("oauth exchange codes issued before a user's sessions are revoked are refused", {skip: !url}, async t => {
+  const port = await openPort(t), other = await openPort(t), monitor = await openPort(t);
+  const client = await oauthClient(t, port, {provider: "github", email: "revoke-" + randomUUID() + "@example.test"});
+  const exchange = held => client.auth.exchangeOAuthCode(held.exchangeCode, "browser", "", held.exchangeBinding);
+
+  const issued = await client.signIn();
+  await client.auth.revokeUserSessions(issued.userId);
+  await rejectsWith(exchange(issued), "invalid_code");
+
+  // An exchange that arrives while the revocation is still open waits for the account and is refused.
+  const pending = await client.signIn();
+  const [{pid}] = await port.query("select pg_backend_pid() as pid");
+  let exchanging;
+  await other.transaction(async tx => {
+    await client.auth.revokeUserSessions(pending.userId, tx);
+    exchanging = exchange(pending);
+    exchanging.catch(() => {});
+    for (let attempt = 0; ; attempt++) {
+      const [row] = await monitor.query("select wait_event_type from pg_stat_activity where pid = $1", [pid]);
+      if (row?.wait_event_type === "Lock") break;
+      assert.ok(attempt < 500, "the exchange must wait for the account");
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+  });
+  await rejectsWith(exchanging, "invalid_code");
+
+  assert.equal((await exchange(await client.signIn())).id, issued.userId);
+});

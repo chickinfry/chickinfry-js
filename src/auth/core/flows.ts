@@ -238,8 +238,22 @@ export class Flows {
   async commitPasswordReset(tx: Store, input: Awaited<ReturnType<Flows["preparePasswordReset"]>>) {
     await this.consumeActionToken(tx, input.row, "password_reset");
     const user = await tx.user(input.row.userId);
-    await tx.resetPassword(input.row.userId, input.passwordHash);
+    await this.revokeSessions(tx, input.row.userId, input.passwordHash);
     if (user?.emailVerifiedAt === null) await this.proveAddress(tx, user, this.timestamp());
+  }
+
+  async commitSessionRevocation(tx: Store, userId: string): Promise<void> {
+    if (!await this.revokeSessions(tx, userId)) throw new AuthError("not_found", 404);
+  }
+
+  /**
+   * The account is written first. A device approval or issuance that already holds it finishes before the
+   * approvals are cancelled, and one that comes later is refused by the new version.
+   */
+  private async revokeSessions(tx: Store, userId: string, passwordHash?: string): Promise<boolean> {
+    const raised = await tx.raiseSessionVersion(userId, passwordHash);
+    await tx.denyApprovedDevices(userId);
+    return raised;
   }
 
   /** Whoever chose the password had not proved the address until now, so sign-in they linked must not outlive the proof. */

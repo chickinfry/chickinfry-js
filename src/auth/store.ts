@@ -1,6 +1,6 @@
 import { cleanupBudgetMillis } from "../database-budget.js";
 import { and, or, createDatabase, appAuthSessionsTable, type DatabasePort } from "./private/database.js";
-import { encodeTimestampValue } from "../orm.js";
+import { encodeTimestampValue, MissingMutationTargetError } from "../orm.js";
 import { insertIfAbsent } from "../orm-internal.js";
 import { cleanupCandidates as candidates, emailPolicy, type CleanupCondition } from "./core/rules.js";
 import type { Store } from "./core/store.js";
@@ -66,8 +66,17 @@ export function createStore(port: DatabasePort): RuntimeStore {
     markEmailVerified: async (id, emailVerifiedAt) => {
       await db.appAuthUsers.update({id}, {emailVerifiedAt});
     },
-    resetPassword: async (id, passwordHash) => {
-      await db.appAuthUsers.incrementIf({id}, c => c.disabledAt.isNull(), {sessionVersion: 1}, {passwordHash});
+    raiseSessionVersion: async (id, passwordHash) => {
+      // A disabled account is revoked too, so that enabling it again brings no session back.
+      if (passwordHash !== undefined) {
+        return await db.appAuthUsers.incrementIf({id}, c => c.disabledAt.isNull(), {sessionVersion: 1}, {passwordHash}) !== undefined;
+      }
+      try { await db.appAuthUsers.increment({id}, {sessionVersion: 1}); }
+      catch (error) {
+        if (error instanceof MissingMutationTargetError) return false;
+        throw error;
+      }
+      return true;
     },
     actionByToken: async (hash, kind) => (await db.appAuthActionTokens.findMany({
       where: c => and(c.tokenHash.eq(hash), c.kind.eq(kind)), limit: 1,

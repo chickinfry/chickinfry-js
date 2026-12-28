@@ -113,6 +113,15 @@ function memoryDeviceStore() {
       refreshes.set(row.id, row);
       return row;
     },
+    async raiseSessionVersion(id, passwordHash) {
+      const user = users.get(id);
+      if (!user || user.disabledAt !== null) return false;
+      users.set(id, {...user, sessionVersion: user.sessionVersion + 1, ...(passwordHash === undefined ? {} : {passwordHash})});
+      return true;
+    },
+    async denyApprovedDevices(id) {
+      for (const [key, row] of requests) if (row.userId === id && row.status === "approved") requests.set(key, {...row, status: "denied"});
+    },
   };
 }
 
@@ -197,6 +206,52 @@ test("sans-IO flows bind device describe to decide and fail closed on subject mi
   const denied = await deny(flows, store, {id: bob.id, sessionId: bobSession.id}, second.userCode, secondDescribed.approvalToken);
   assert.equal(denied.status, "denied");
   await rejected(flows.pollDevice(second.deviceCode), "access_denied", 400);
+});
+
+// Ends every session of an account without a database. It pins what the stored revocation promises for the device
+// sign-ins that account approved: none of them issues a session afterwards, on its own or through a stale read.
+test("a revoked account's approved device sign-ins stay ended and another account keeps its own", async () => {
+  let now = Date.parse("2026-12-20T00:00:00.000Z");
+  const store = memoryDeviceStore();
+  const flows = createMemoryFlows(store, () => now);
+  const alice = store.addUser(randomUUID(), "alice@example.test");
+  const bob = store.addUser(randomUUID(), "bob@example.test");
+  const aliceSession = store.addSession(randomUUID(), alice.id, new Date(now).toISOString());
+  const bobSession = store.addSession(randomUUID(), bob.id, new Date(now).toISOString());
+  const approve = async (user, session, name) => {
+    const started = await flows.startDevice({deviceName: name}, "198.51.100.8");
+    const {approvalToken} = await flows.describeDevice(started.userCode, undefined, user.id);
+    const candidate = await flows.prepareDeviceApproval({id: user.id}, started.userCode, approvalToken);
+    assert.equal((await flows.commitDeviceApproval(store, {id: user.id, sessionId: session.id}, candidate, approvalToken)).status, "approved");
+    return {...started, stale: {...store.requests.get(candidate.id)}};
+  };
+  const aliceDevice = await approve(alice, aliceSession, "cli-a");
+  const bobDevice = await approve(bob, bobSession, "cli-b");
+
+  await rejected(flows.commitSessionRevocation(store, randomUUID()), "not_found", 404);
+  await flows.commitSessionRevocation(store, alice.id);
+  assert.equal(store.users.get(bob.id).sessionVersion, 1, "another account is not revoked");
+
+  // The approval is cancelled, so the poll learns the outcome and an exchange holding the row as it was
+  // before the revocation cannot issue a session.
+  await rejected(flows.pollDevice(aliceDevice.deviceCode), "access_denied", 400);
+  await rejected(flows.commitDeviceExchange(store, aliceDevice.stale), "access_denied", 400);
+  assert.equal(store.sessions.size, 2, "no session was issued");
+  now += 5_000;
+  await rejected(flows.pollDevice(aliceDevice.deviceCode), "access_denied", 400);
+
+  // The session that approved it has ended, so it can neither approve a new request nor deny the old one.
+  const next = await flows.startDevice({deviceName: "cli-c"}, "198.51.100.9");
+  const described = await flows.describeDevice(next.userCode, undefined, alice.id);
+  const pending = await flows.prepareDeviceApproval({id: alice.id}, next.userCode, described.approvalToken);
+  await rejected(flows.commitDeviceApproval(store, {id: alice.id, sessionId: aliceSession.id}, pending, described.approvalToken), "invalid_token", 401);
+  await rejected(deny(flows, store, {id: alice.id, sessionId: aliceSession.id}, next.userCode, described.approvalToken), "invalid_token", 401);
+  assert.equal(store.requests.get(pending.id).status, "pending");
+
+  // The other account's approval is intact and still issues its session.
+  now += 5_000;
+  const exchanged = await flows.commitDeviceExchange(store, (await flows.pollDevice(bobDevice.deviceCode)).candidate);
+  assert.equal(exchanged.userId, bob.id);
 });
 
 test("router threads session credentials on describe and requires approval_token on decide", async () => {
@@ -476,12 +531,12 @@ test("every rejected approve or deny leaves the device request and sessions unto
 });
 
 // A hook decides from application state; the tests stand in for it with a mutable verdict.
-async function guardedDevice(t, hooks) {
+async function guardedDevice(t, hooks, wrap = connection => connection) {
   const {createPostgresPort} = await import("../internal/database/dist/postgres.js");
   const port = createPostgresPort(url);
   t.after(async () => { await port.close(); });
   let clock = Date.now();
-  const auth = new Auth(port, [], () => clock, hooks, {deviceVerificationBase: "https://app.example.test"});
+  const auth = new Auth(wrap(port), [], () => clock, hooks, {deviceVerificationBase: "https://app.example.test"});
   const email = randomUUID() + "@example.test";
   const account = await auth.signup(email, password);
   const user = {id: account.userId, sessionId: account.sessionId};
@@ -540,6 +595,42 @@ test("a hook refusal at issuance ends the request without telling the device why
   await rejected(device.poll(), "access_denied", 400);
   assert.deepEqual(await device.state(), refused);
   assert.equal(asked, 2);
+});
+
+test("a refusal that cannot be stored fails the poll without the database error and issues nothing", {skip: !url, timeout: 120000}, async t => {
+  let suspended = false, broken = false;
+  const failure = Object.assign(new Error("connection to db.internal.example lost"), {code: "08006"});
+  // Only the statement that stores the refusal, outside the rolled-back transaction, fails.
+  const device = await guardedDevice(t, {async deviceAuthorizing(tx, user) {
+    if (!suspended) return;
+    await markVerified(tx, user.id);
+    return {reject: "This account is suspended."};
+  }}, port => ({transaction: work => port.transaction(work), async query(sql, parameters) {
+    if (broken && /^update "public"\."app_auth_device_requests" set "status"/.test(sql)) throw failure;
+    return port.query(sql, parameters);
+  }}));
+  assert.equal((await device.approve()).status, "approved");
+  const approved = await device.state();
+  const logged = [];
+  t.mock.method(console, "error", line => logged.push(line));
+  suspended = broken = true;
+  await assert.rejects(device.poll(), error => error instanceof AuthError && error.status === 500 &&
+    error.code === "device_authorization_check_failed" && !/db\.internal|suspended/.test(error.message + error.stack));
+  assert.deepEqual(logged.map(line => JSON.parse(line)), [{cause: "device_refusal_not_stored", code: "08006"}]);
+  // No session, no hook write, and the approval is still there for the next poll to decide.
+  assert.deepEqual(await device.state(), approved);
+  // Only something shaped like an error code is logged, whatever a driver puts there.
+  for (const code of ["postgres://chik:secret@db.internal.example/chik", "x".repeat(65)]) {
+    failure.code = code;
+    device.wait();
+    await rejected(device.poll(), "device_authorization_check_failed", 500);
+    assert.deepEqual(JSON.parse(logged.at(-1)), {cause: "device_refusal_not_stored"});
+  }
+  broken = false;
+  device.wait();
+  await rejected(device.poll(), "access_denied", 400);
+  assert.equal((await device.state()).request.status, "denied");
+  assert.deepEqual((await device.state()).sessions, approved.sessions);
 });
 
 test("an exchange that fails keeps the approval and is retried only once per interval", {skip: !url, timeout: 120000}, async t => {
@@ -950,7 +1041,10 @@ for (const name of ["logout", "password reset"]) {
     const {createPostgresPort} = await import("../internal/database/dist/postgres.js");
     const other = await otherConnection(t), monitor = await otherConnection(t);
     const mail = [], tasks = [];
-    const outside = new Auth(other, [], Date.now, {}, {email: {verification: "off"}, async sendMailTemplate(input) { mail.push(input); }},
+    let hold;
+    const holding = {query: (sql, parameters) => other.query(sql, parameters),
+      transaction: async work => { await hold?.(); return other.transaction(work); }};
+    const outside = new Auth(holding, [], Date.now, {}, {email: {verification: "off"}, async sendMailTemplate(input) { mail.push(input); }},
       {waitUntil(work) { tasks.push(work); }, createPort(signal) { return createPostgresPort(url, signal); }});
     t.after(async () => { await Promise.all(tasks); });
     let end, ended, waited;
@@ -963,13 +1057,23 @@ for (const name of ["logout", "password reset"]) {
       await outside.requestPasswordReset(device.email);
       await Promise.all(tasks);
       const sent = mail.findLast(message => message.template === "password_reset");
-      end = () => outside.resetPassword(sent.variables.token, "another correct horse battery");
+      // Hashing the password can take longer than the hook may run, so it finishes before the approval starts
+      // and the reset waits at its transaction.
+      let release, hashed;
+      const gate = new Promise(resolve => { release = resolve; });
+      const ready = new Promise(resolve => { hashed = resolve; });
+      hold = () => { hold = undefined; hashed(); return gate; };
+      const reset = outside.resetPassword(sent.variables.token, "another correct horse battery");
+      reset.catch(() => {});
+      await Promise.race([ready, reset]);
+      end = () => { release(); return reset; };
     }
     const pid = await backend(other);
     assert.equal((await device.approve()).status, "approved");
     await ended;
     assert.equal(waited, true);
     await rejected(outside.session(device.account.accessToken), "invalid_token", 401);
+    if (name === "password reset") await rejected(device.poll(), "access_denied", 400);
   });
 }
 
@@ -1090,4 +1194,422 @@ test("the commit itself refuses a forged approval value and an ended session", a
     await rejected(flows.lockSessionUser(store, session.id), "invalid_token", 401);
   }
   assert.equal(store.requests.get(candidate.id).status, "pending");
+});
+
+// An application decides suspension from its own rows. This table stands in for them and is dropped afterwards,
+// so the migration plans that later share the database never see it.
+async function suspendableApplication(t) {
+  const {createPostgresPort} = await import("../internal/database/dist/postgres.js");
+  const port = createPostgresPort(url);
+  const table = "public.verify_accounts_" + randomUUID().replaceAll("-", "");
+  await port.query(`CREATE TABLE ${table} (user_id uuid PRIMARY KEY, suspended boolean NOT NULL)`, []);
+  t.after(async () => {
+    // Closed first: a query here would queue behind a transaction that never ends, and so would the drop behind
+    // its lock. Closing does not wait, and ends that transaction.
+    await port.close();
+    const cleanup = createPostgresPort(url);
+    try { await cleanup.query(`DROP TABLE ${table}`, []); }
+    finally { await cleanup.close(); }
+  });
+  const mail = [], tasks = [];
+  const auth = new Auth(port, [], Date.now, {}, {deviceVerificationBase: "https://app.example.test",
+    email: {verification: "off"}, async sendMailTemplate(input) { mail.push(input); }},
+    {waitUntil(work) { tasks.push(work); }, createPort(signal) { return createPostgresPort(url, signal); }});
+  t.after(async () => { await Promise.all(tasks); });
+  const setSuspended = (db, id, suspended) => db.query(`INSERT INTO ${table} (user_id, suspended) VALUES ($1, $2)
+    ON CONFLICT (user_id) DO UPDATE SET suspended = EXCLUDED.suspended`, [id, suspended]);
+  const suspended = async id => (await port.query(`SELECT suspended FROM ${table} WHERE user_id = $1`, [id]))[0]?.suspended === true;
+  // Calls that join a transaction of `port` come from an Auth on another connection. One that ignored the handle
+  // would then commit on its own and fail an assertion, instead of waiting for the transaction around it.
+  const revoker = new Auth(await otherConnection(t));
+  const suspend = id => port.transaction(async tx => {
+    await revoker.revokeUserSessions(id, tx);
+    await setSuspended(tx, id, true);
+  });
+  const account = async () => {
+    const email = randomUUID() + "@example.test";
+    const browser = await auth.signup(email, password, "", "browser");
+    return {email, id: browser.id, browser, native: await auth.signin(email, password)};
+  };
+  const approvedDevice = async owner => {
+    const session = await auth.session(owner.browser.credential, "browser");
+    const started = await auth.startDeviceAuthorization({}, callerId());
+    const {approvalToken} = await auth.describeDeviceAuthorization(started.userCode, undefined, session);
+    await auth.approveDeviceAuthorization(session, started.userCode, approvalToken);
+    return started;
+  };
+  const resetPassword = async (owner, next) => {
+    await auth.requestPasswordReset(owner.email);
+    await Promise.all(tasks);
+    const sent = mail.findLast(message => message.to === owner.email && message.template === "password_reset");
+    await auth.resetPassword(sent.variables.token, next);
+  };
+  return {port, auth, revoker, setSuspended, suspended, suspend, account, approvedDevice, resetPassword, mail, tasks};
+}
+
+/** Names the credentials that still work. A refusal other than an authentication one fails the test. */
+async function stillAccepted(uses) {
+  const accepted = [];
+  for (const [name, use] of Object.entries(uses)) {
+    try { await use(); accepted.push(name); }
+    catch (error) { if (!(error instanceof AuthError) || error.status !== 401) throw error; }
+  }
+  return accepted;
+}
+
+test("credentials issued before a suspension stay refused after it is lifted", {skip: !url, timeout: 120000}, async t => {
+  const app = await suspendableApplication(t);
+  const owner = await app.account();
+  const device = await app.auth.pollDeviceAuthorization((await app.approvedDevice(owner)).deviceCode);
+  const approved = await app.approvedDevice(owner);
+  const bystander = await app.account();
+  const browserSession = await app.auth.session(owner.browser.credential, "browser");
+  const nativeSession = await app.auth.session(owner.native.accessToken);
+  await app.auth.revalidateSession(browserSession.sessionId, owner.id, "browser");
+  await app.auth.revalidateSession(nativeSession.sessionId, owner.id);
+
+  await app.suspend(owner.id);
+  await app.setSuspended(app.port, owner.id, false);
+
+  assert.deepEqual(await stillAccepted({
+    "browser session": () => app.auth.session(owner.browser.credential, "browser"),
+    "native access token": () => app.auth.session(owner.native.accessToken),
+    "native refresh token": () => app.auth.refresh(owner.native.refreshToken),
+    "device access token": () => app.auth.session(device.accessToken),
+    "device refresh token": () => app.auth.refresh(device.refreshToken),
+    "browser connection": () => app.auth.revalidateSession(browserSession.sessionId, owner.id, "browser"),
+    "native connection": () => app.auth.revalidateSession(nativeSession.sessionId, owner.id),
+  }), []);
+  await rejected(app.auth.pollDeviceAuthorization(approved.deviceCode), "access_denied", 400);
+  assert.equal((await app.auth.session(bystander.native.accessToken)).id, bystander.id, "another account keeps its sessions");
+
+  // Signing in again works on every transport, including a new device sign-in.
+  const browser = await app.auth.signin(owner.email, password, "browser");
+  assert.equal((await app.auth.session(browser.credential, "browser")).id, owner.id);
+  const native = await app.auth.signin(owner.email, password);
+  assert.equal((await app.auth.session((await app.auth.refresh(native.refreshToken)).accessToken)).id, owner.id);
+  const again = await app.auth.pollDeviceAuthorization((await app.approvedDevice({...owner, browser})).deviceCode);
+  assert.equal((await app.auth.session(again.accessToken)).id, owner.id);
+});
+
+test("a device approved before a password reset gets no session", {skip: !url, timeout: 120000}, async t => {
+  const app = await suspendableApplication(t);
+  const owner = await app.account();
+  const started = await app.approvedDevice(owner);
+  const status = async () => (await app.port.query(
+    "SELECT status FROM public.app_auth_device_requests WHERE device_code_hash = $1", [hashToken(started.deviceCode)]))[0].status;
+  assert.equal(await status(), "approved");
+  await app.resetPassword(owner, "another correct horse battery");
+  assert.equal(await status(), "denied", "the reset cancels the approval with the sessions");
+  await rejected(app.auth.pollDeviceAuthorization(started.deviceCode), "access_denied", 400);
+  // Nothing brings the cancelled approval back, and the new password still signs a new device in.
+  await rejected(app.auth.pollDeviceAuthorization(started.deviceCode), "access_denied", 400);
+  const native = await app.auth.signin(owner.email, "another correct horse battery");
+  assert.equal((await app.auth.session(native.accessToken)).id, owner.id);
+  const browser = await app.auth.signin(owner.email, "another correct horse battery", "browser");
+  const again = await app.auth.pollDeviceAuthorization((await app.approvedDevice({...owner, native, browser})).deviceCode);
+  assert.equal((await app.auth.session(again.accessToken)).id, owner.id);
+});
+
+test("a password reset asked for before the account was disabled is refused and changes nothing", {skip: !url, timeout: 120000}, async t => {
+  const app = await suspendableApplication(t);
+  const owner = await app.account();
+  const started = await app.approvedDevice(owner);
+  const account = async () => (await app.port.query(
+    "SELECT password_hash, session_version FROM public.app_auth_users WHERE id = $1", [owner.id]))[0];
+  const disable = value => app.port.query(`UPDATE public.app_auth_users SET disabled_at = ${value} WHERE id = $1`, [owner.id]);
+  const approval = async () => (await app.port.query(
+    "SELECT status FROM public.app_auth_device_requests WHERE device_code_hash = $1", [hashToken(started.deviceCode)]))[0].status;
+  await app.auth.requestPasswordReset(owner.email);
+  await Promise.all(app.tasks);
+  const sent = app.mail.findLast(message => message.to === owner.email && message.template === "password_reset");
+  const before = await account();
+  assert.equal(await approval(), "approved");
+
+  await disable("now()");
+  await rejected(app.auth.resetPassword(sent.variables.token, "another correct horse battery"), "invalid_token", 400);
+  assert.deepEqual(await account(), before);
+  assert.equal(await approval(), "approved");
+
+  // The token was neither used nor replaced, so it still serves once the account is enabled again.
+  await disable("NULL");
+  await app.auth.resetPassword(sent.variables.token, "another correct horse battery");
+  const after = await account();
+  assert.equal(after.session_version, before.session_version + 1);
+  assert.notEqual(after.password_hash, before.password_hash);
+  await rejected(app.auth.pollDeviceAuthorization(started.deviceCode), "access_denied", 400);
+});
+
+test("a revocation is saved or rolled back with the application's own change", {skip: !url, timeout: 120000}, async t => {
+  const app = await suspendableApplication(t);
+  const owner = await app.account();
+  const approved = await app.approvedDevice(owner);
+  const version = async () => (await app.port.query("SELECT session_version FROM public.app_auth_users WHERE id = $1", [owner.id]))[0].session_version;
+  const before = await version();
+
+  await assert.rejects(app.port.transaction(async tx => {
+    await app.setSuspended(tx, owner.id, true);
+    await app.revoker.revokeUserSessions(owner.id, tx);
+    throw new Error("the application gives up");
+  }), /gives up/);
+  assert.equal(await app.suspended(owner.id), false);
+  assert.equal(await version(), before);
+  // The root handle is not a transaction, so nothing is written through it.
+  await assert.rejects(app.auth.revokeUserSessions(owner.id, app.port), /open transaction/);
+  assert.equal(await version(), before);
+  assert.equal((await app.auth.session(owner.native.accessToken)).id, owner.id);
+  const device = await app.auth.pollDeviceAuthorization(approved.deviceCode);
+  assert.equal((await app.auth.session(device.accessToken)).id, owner.id);
+
+  // An unknown user is an error, so a mistyped id does not leave the application's mark behind.
+  const unknown = randomUUID();
+  await rejected(app.port.transaction(async tx => {
+    await app.setSuspended(tx, unknown, true);
+    await app.revoker.revokeUserSessions(unknown, tx);
+  }), "not_found", 404);
+  assert.equal(await app.suspended(unknown), false);
+  await rejected(app.auth.revokeUserSessions(unknown), "not_found", 404);
+  await rejected(app.auth.revokeUserSessions("someone@example.test"), "invalid_input", 400);
+  await rejected(app.auth.revokeUserSessions(undefined), "invalid_input", 400);
+
+  await app.suspend(owner.id);
+  assert.equal(await app.suspended(owner.id), true);
+  await rejected(app.auth.session(owner.native.accessToken), "invalid_token", 401);
+});
+
+test("a failed session version write is reported as that failure, in and outside a transaction", {skip: !url, timeout: 120000}, async t => {
+  const app = await suspendableApplication(t);
+  const owner = await app.account();
+  const approved = await app.approvedDevice(owner);
+  const version = async () => (await app.port.query("SELECT session_version FROM public.app_auth_users WHERE id = $1", [owner.id]))[0].session_version;
+  const before = await version();
+  const failure = Object.assign(new Error("connection to db.internal.example lost"), {code: "08006"});
+  // Only the statement that raises the session version fails, on whichever connection runs it.
+  let broken = true;
+  const held = await otherConnection(t);
+  const through = connection => async (sql, parameters) => {
+    if (broken && /^update "public"\."app_auth_users" set "session_version"/.test(sql)) throw failure;
+    return connection.query(sql, parameters);
+  };
+  const intercept = connection => ({transaction: connection.transaction, query: through(connection)});
+  const revoker = new Auth({...held, query: through(held), transaction: work => held.transaction(tx => work(intercept(tx)))});
+
+  await assert.rejects(revoker.revokeUserSessions(owner.id), error => error === failure);
+  await assert.rejects(held.transaction(async tx => {
+    await app.setSuspended(tx, owner.id, true);
+    await revoker.revokeUserSessions(owner.id, intercept(tx));
+  }), error => error === failure);
+  // Nothing was written, and the application's own change went with it.
+  assert.equal(await app.suspended(owner.id), false);
+  assert.equal(await version(), before);
+  assert.equal((await app.auth.session(owner.native.accessToken)).id, owner.id);
+
+  // A missing account is still told apart once the statement runs.
+  broken = false;
+  await rejected(revoker.revokeUserSessions(randomUUID()), "not_found", 404);
+  await revoker.revokeUserSessions(owner.id);
+  assert.equal(await version(), before + 1);
+  await rejected(app.auth.pollDeviceAuthorization(approved.deviceCode), "access_denied", 400);
+});
+
+test("revoking works outside a transaction, again, and on a disabled account", {skip: !url, timeout: 120000}, async t => {
+  const app = await suspendableApplication(t);
+  const owner = await app.account();
+  const started = await app.approvedDevice(owner);
+  const disable = value => app.port.query(`UPDATE public.app_auth_users SET disabled_at = ${value} WHERE id = $1`, [owner.id]);
+  await disable("now()");
+  await app.auth.revokeUserSessions(owner.id);
+  await app.auth.revokeUserSessions(owner.id);
+  await app.auth.revokeUserSessions(owner.id.toUpperCase());
+  await disable("NULL");
+  assert.deepEqual(await stillAccepted({
+    "browser session": () => app.auth.session(owner.browser.credential, "browser"),
+    "native access token": () => app.auth.session(owner.native.accessToken),
+    "native refresh token": () => app.auth.refresh(owner.native.refreshToken),
+  }), []);
+  // Enabling the account again brings back neither the sessions nor the device sign-in it approved.
+  await rejected(app.auth.pollDeviceAuthorization(started.deviceCode), "access_denied", 400);
+  const native = await app.auth.signin(owner.email, password);
+  assert.equal((await app.auth.session(native.accessToken)).id, owner.id);
+  const browser = await app.auth.signin(owner.email, password, "browser");
+  const again = await app.auth.pollDeviceAuthorization((await app.approvedDevice({...owner, native, browser})).deviceCode);
+  assert.equal((await app.auth.session(again.accessToken)).id, owner.id);
+});
+
+/** Holds the caller after its first matching statement, inside or outside a transaction, until released. */
+function pausing(port, pattern) {
+  let reach, release, held = false;
+  const reached = new Promise(resolve => { reach = resolve; });
+  const gate = new Promise(resolve => { release = resolve; });
+  const through = connection => async (sql, parameters) => {
+    const rows = await connection.query(sql, parameters);
+    if (!held && pattern.test(sql)) { held = true; reach(); await gate; }
+    return rows;
+  };
+  return {reached, release, port: {
+    query: through(port),
+    transaction: work => port.transaction(tx => work({transaction: tx.transaction, query: through(tx)})),
+  }};
+}
+
+const reachedPause = (gate, work) => Promise.race([gate.reached,
+  work.then(() => { throw new Error("the pause point was never reached"); })]);
+
+// Every way to get or extend a session, each paused after the statement that decides what it issues.
+const issuers = [
+  {name: "a password sign-in", pauseAfter: /insert into "public"\."app_auth_sessions"/, blocks: true,
+    prepare: async ({account}) => auth => auth.signin(account.email, password), refusal: ["invalid_credentials", 401]},
+  {name: "a refresh", pauseAfter: /from "public"\."app_auth_users"/, blocks: false,
+    prepare: async ({account}) => auth => auth.refresh(account.native.refreshToken)},
+  {name: "an identity sign-in", pauseAfter: /from "public"\."app_auth_users"/, blocks: false,
+    prepare: async ({auth, provider}) => {
+      await auth.signinIdentity(provider.id, provider.subject);
+      return racer => racer.signinIdentity(provider.id, provider.subject);
+    }},
+  // The exchange first records its attempt outside any transaction; the revocation opens after that.
+  {name: "a device token exchange", pauseAfter: /insert into "public"\."app_auth_sessions"/, blocks: true,
+    openAfter: /^update "public"\."app_auth_device_requests" set "last_polled_at"/,
+    prepare: async ({account, approve}) => {
+      const started = await approve(account);
+      return auth => auth.pollDeviceAuthorization(started.deviceCode);
+    }, refusal: ["access_denied", 400]},
+];
+
+async function racing(t, pauseAfter) {
+  const app = await suspendableApplication(t);
+  const subject = randomUUID(), email = subject + "@example.test";
+  const provider = {id: "directory", subject, async verify() { return {subject, verifiedEmail: email}; }};
+  const other = await otherConnection(t), monitor = await otherConnection(t), held = await otherConnection(t);
+  const gate = pauseAfter && pausing(held, pauseAfter);
+  const options = {deviceVerificationBase: "https://app.example.test"};
+  return {auth: new Auth(app.port, [provider], Date.now, {}, options), provider, gate, monitor, other,
+    base: app, account: await app.account(),
+    racer: new Auth(gate ? gate.port : held, [provider], Date.now, {}, options), pid: await backend(held)};
+}
+
+const refusedAfterwards = async (auth, tokens) => assert.deepEqual(await stillAccepted({
+  "access token": () => auth.session(tokens.accessToken),
+  "refresh token": () => auth.refresh(tokens.refreshToken),
+}), []);
+
+for (const issuer of issuers) {
+  test(issuer.name + " that is under way does not survive a revocation", {skip: !url, timeout: 120000}, async t => {
+    const race = await racing(t, issuer.pauseAfter);
+    const start = await issuer.prepare({...race, approve: race.base.approvedDevice});
+    const issuing = start(race.racer);
+    issuing.catch(() => {});
+    await reachedPause(race.gate, issuing);
+    const revokerPid = await backend(race.other);
+    const revoking = new Auth(race.other).revokeUserSessions((await userOf(race, issuer)).id);
+    revoking.catch(() => {});
+    try {
+      // An issuance that holds the account makes the revocation wait; one that does not is stamped with the old version.
+      if (issuer.blocks) assert.equal(await waitsForLock(race.monitor, revokerPid, revoking), true);
+      else await revoking;
+    } finally { race.gate.release(); }
+    const tokens = await issuing;
+    await revoking;
+    await refusedAfterwards(race.auth, tokens);
+  });
+
+  test(issuer.name + " that meets an open revocation gets nothing usable", {skip: !url, timeout: 120000}, async t => {
+    const race = await racing(t, issuer.openAfter);
+    const start = await issuer.prepare({...race, approve: race.base.approvedDevice});
+    const {id} = await userOf(race, issuer);
+    let issuing;
+    const begin = () => {
+      issuing = start(race.racer);
+      issuing.catch(() => {});
+    };
+    if (issuer.openAfter) {
+      begin();
+      await reachedPause(race.gate, issuing);
+    }
+    await race.other.transaction(async tx => {
+      await race.base.revoker.revokeUserSessions(id, tx);
+      if (issuer.openAfter) race.gate.release();
+      else begin();
+      if (issuer.blocks) assert.equal(await waitsForLock(race.monitor, race.pid, issuing), true);
+      else await issuing;
+    });
+    if (issuer.refusal) await rejected(issuing, ...issuer.refusal);
+    else await refusedAfterwards(race.auth, await issuing);
+  });
+}
+
+test("a poll that arrives during an open revocation gets no session then or later", {skip: !url, timeout: 120000}, async t => {
+  const race = await racing(t);
+  const started = await race.base.approvedDevice(race.account);
+  let polling;
+  await race.other.transaction(async tx => {
+    await race.base.revoker.revokeUserSessions(race.account.id, tx);
+    polling = race.racer.pollDeviceAuthorization(started.deviceCode);
+    polling.catch(() => {});
+    assert.equal(await waitsForLock(race.monitor, race.pid, polling), true);
+  });
+  // It waited for the request row, so it could not record its attempt; the next poll learns the outcome.
+  await rejected(polling, "slow_down", 400);
+  await rejected(race.racer.pollDeviceAuthorization(started.deviceCode), "access_denied", 400);
+});
+
+/** The identity sign-in creates its own account; every other issuer acts on the password account. */
+async function userOf(race, issuer) {
+  if (issuer.name !== "an identity sign-in") return race.account;
+  const [row] = await race.monitor.query("SELECT user_id AS id FROM public.app_auth_identities WHERE provider = $1 AND subject = $2",
+    [race.provider.id, race.provider.subject]);
+  return row;
+}
+
+test("a device approval that holds the session is cancelled by the revocation waiting for it", {skip: !url, timeout: 120000}, async t => {
+  const race = await racing(t, /^update "public"\."app_auth_device_requests" set/);
+  const session = await race.auth.session(race.account.browser.credential, "browser");
+  const started = await race.auth.startDeviceAuthorization({}, callerId());
+  const {approvalToken} = await race.auth.describeDeviceAuthorization(started.userCode, undefined, session);
+  const held = race.racer.approveDeviceAuthorization(session, started.userCode, approvalToken);
+  held.catch(() => {});
+  await race.gate.reached;
+  const revokerPid = await backend(race.other);
+  const revoking = new Auth(race.other).revokeUserSessions(race.account.id);
+  revoking.catch(() => {});
+  try { assert.equal(await waitsForLock(race.monitor, revokerPid, revoking), true); }
+  finally { race.gate.release(); }
+  assert.equal((await held).status, "approved");
+  await revoking;
+  await rejected(race.auth.pollDeviceAuthorization(started.deviceCode), "access_denied", 400);
+});
+
+test("a device approval that meets an open revocation is refused", {skip: !url, timeout: 120000}, async t => {
+  const race = await racing(t);
+  const session = await race.auth.session(race.account.browser.credential, "browser");
+  const started = await race.auth.startDeviceAuthorization({}, callerId());
+  const {approvalToken} = await race.auth.describeDeviceAuthorization(started.userCode, undefined, session);
+  let approving;
+  await race.other.transaction(async tx => {
+    await race.base.revoker.revokeUserSessions(race.account.id, tx);
+    approving = race.racer.approveDeviceAuthorization(session, started.userCode, approvalToken);
+    approving.catch(() => {});
+    assert.equal(await waitsForLock(race.monitor, race.pid, approving), true);
+  });
+  await rejected(approving, "invalid_token", 401);
+  await rejected(race.auth.pollDeviceAuthorization(started.deviceCode), "authorization_pending", 400);
+});
+
+// Sign-in locks an account and then an old session, approval the other way round. A revocation must add to
+// neither order, so it takes no session lock.
+test("a revocation does not wait for a session that another request holds", {skip: !url, timeout: 120000}, async t => {
+  const race = await racing(t, /^update "public"\."app_auth_sessions" set "revoked_at"/);
+  const session = await race.auth.session(race.account.browser.credential, "browser");
+  const started = await race.auth.startDeviceAuthorization({}, callerId());
+  const {approvalToken} = await race.auth.describeDeviceAuthorization(started.userCode, undefined, session);
+  // Paused with the session row locked and the account row not yet locked.
+  const approving = race.racer.approveDeviceAuthorization(session, started.userCode, approvalToken);
+  approving.catch(() => {});
+  await reachedPause(race.gate, approving);
+  const revokerPid = await backend(race.other);
+  const revoking = new Auth(race.other).revokeUserSessions(race.account.id);
+  revoking.catch(() => {});
+  try { assert.equal(await waitsForLock(race.monitor, revokerPid, revoking), false); }
+  finally { race.gate.release(); }
+  await revoking;
+  await rejected(approving, "invalid_token", 401);
 });

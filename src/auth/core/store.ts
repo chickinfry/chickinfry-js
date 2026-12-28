@@ -135,7 +135,14 @@ export interface Store {
   createUser(email: string, passwordHash: string | null): Promise<AppAuthUsersRow>;
   lockUser(id: string, version: number): Promise<AppAuthUsersRow | undefined>;
   markEmailVerified(userId: string, at: string): Promise<void>;
-  resetPassword(userId: string, passwordHash: string): Promise<void>;
+  /**
+   * Ends every session, refresh token and sign-in code of the account, which all carry the version raised here.
+   * A new password hash is stored with the same write, unless the account is disabled.
+   * False when no account was changed.
+   */
+  raiseSessionVersion(userId: string, passwordHash?: string): Promise<boolean>;
+  /** Cancels the device sign-ins the account approved that have not been exchanged. */
+  denyApprovedDevices(userId: string): Promise<void>;
   actionByToken(hash: string, kind: string): Promise<AppAuthActionTokensRow | undefined>;
   failActionCode(row: AppAuthActionTokensRow): Promise<void>;
   liveActionToken(userId: string, kind: string, at: string): Promise<AppAuthActionTokensRow | undefined>;
