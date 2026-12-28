@@ -187,6 +187,8 @@ export interface Store {
   deviceRequestByUserCodeHash(hash: string): Promise<AppAuthDeviceRequestsRow | undefined>;
   updatePendingDeviceRequest(id: string, at: string, values: Partial<Pick<AppAuthDeviceRequestsRow, "status" | "userId" | "approvedAt" | "authenticatedAt" | "consumedAt" | "lastPolledAt">>): Promise<AppAuthDeviceRequestsRow | undefined>;
   updateApprovedDeviceRequest(id: string, at: string, values: Partial<Pick<AppAuthDeviceRequestsRow, "status" | "consumedAt">>): Promise<AppAuthDeviceRequestsRow | undefined>;
+  /** Records an exchange attempt, unless an earlier one is newer than `before`. */
+  claimDeviceExchange(id: string, at: string, before: string): Promise<AppAuthDeviceRequestsRow | undefined>;
   deleteDeviceRequest(id: string): Promise<void>;
   expiredDeviceRequests(cutoff: string, limit: number): Promise<AppAuthDeviceRequestsRow[]>;
   lockExpiredDeviceRequest(row: AppAuthDeviceRequestsRow, cutoff: string): Promise<AppAuthDeviceRequestsRow | undefined>;

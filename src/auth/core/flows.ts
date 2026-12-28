@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
-import { hashPassword, verifyPassword, randomToken, hashToken, randomCode, hashCode, verifyCode, randomCodeFrom } from "./crypto.js";
+import { hashPassword, verifyPassword, randomToken, hashToken, randomCode, hashCode, verifyCode, randomCodeFrom, deviceApprovalToken, verifyDeviceApprovalToken } from "./crypto.js";
 import { sessionPolicy, sessionExpiry, sessionState, cookieMaxAge, accessLifetimeMillis, normalizeEmail, validatePassword, nextRateLimit,
-  emailPolicy, signupPolicy, emailSigninAllowed, mailRateKeys, actionTokenExpiry, devicePolicy, normalizeUserCode, deviceName, pastedValue, deviceVerificationUri, type SessionPolicy } from "./rules.js";
+  emailPolicy, signupPolicy, emailSigninAllowed, mailRateKeys, actionTokenExpiry, devicePolicy, normalizeUserCode, deviceName, pastedValue, deviceVerificationUri, validateDeviceApprovalToken, type SessionPolicy } from "./rules.js";
 import { AuthError } from "./errors.js";
 import type { Store, AppAuthUsersRow, AppAuthInvitesRow, AppAuthSessionsRow, AppAuthRefreshTokensRow, AppAuthRateLimitsRow, AppAuthSignupRequestsRow,
   AppAuthDeviceRequestsRow, SessionFacts, SessionKey, SessionUser } from "./store.js";
@@ -367,7 +367,13 @@ export class Flows {
     // Lookups that no budget counts would let anyone enumerate pending codes.
     if (!callerIp && userId === undefined) throw new AuthError("unauthenticated", 401);
     const candidate = await this.lookupDevice(code, callerIp, userId);
-    return {deviceName: candidate.deviceName, createdAt: candidate.createdAt, expiresAt: candidate.expiresAt};
+    return {
+      deviceName: candidate.deviceName,
+      createdAt: candidate.createdAt,
+      expiresAt: candidate.expiresAt,
+      userId: userId ?? null,
+      approvalToken: userId === undefined ? null : deviceApprovalToken(candidate.deviceCodeHash, candidate.id, userId),
+    };
   }
 
   // A budget shared by every caller would let anonymous requests block all approvals, so
@@ -392,21 +398,47 @@ export class Flows {
     return candidate;
   }
 
-  async prepareDeviceApproval(user: {id: string}, code: string, callerIp?: string): Promise<AppAuthDeviceRequestsRow> {
-    return this.lookupDevice(code, callerIp, user.id);
+  async prepareDeviceDecision(user: {id: string}, code: string, approvalToken: string, callerIp?: string): Promise<AppAuthDeviceRequestsRow> {
+    normalizeUserCode(code);
+    const token = validateDeviceApprovalToken(approvalToken);
+    const candidate = await this.lookupDevice(code, callerIp, user.id);
+    if (!verifyDeviceApprovalToken(candidate.deviceCodeHash, candidate.id, user.id, token)) {
+      throw new AuthError("device_account_mismatch", 409);
+    }
+    return candidate;
   }
 
-  async commitDeviceApproval(tx: Store, user: {id: string; sessionId: string; authenticatedAt?: string | null}, candidate: AppAuthDeviceRequestsRow): Promise<DeviceApproval> {
-    await this.lockSessionUser(tx, user.sessionId);
-    return this.decideDevice(tx, candidate, {status: "approved", userId: user.id, approvedAt: this.timestamp(), authenticatedAt: user.authenticatedAt ?? null});
+  async prepareDeviceApproval(user: {id: string}, code: string, approvalToken: string, callerIp?: string): Promise<AppAuthDeviceRequestsRow> {
+    return this.prepareDeviceDecision(user, code, approvalToken, callerIp);
   }
 
-  async denyDevice(user: {id: string}, code: string, callerIp?: string): Promise<DeviceApproval> {
-    return this.decideDevice(this.db, await this.lookupDevice(code, callerIp, user.id), {status: "denied"});
+  async commitDeviceApproval(tx: Store, user: {id: string; sessionId: string; authenticatedAt?: string | null}, candidate: AppAuthDeviceRequestsRow, approvalToken: string,
+    authorize?: (user: AuthUser) => Promise<void>): Promise<DeviceApproval> {
+    const locked = await this.lockDeviceDecision(tx, user, candidate, approvalToken);
+    await authorize?.(publicUser(locked));
+    // Clearing the poll clock lets the first exchange through without waiting for the interval.
+    return this.decideDevice(tx, candidate, {status: "approved", userId: locked.id, approvedAt: this.timestamp(),
+      authenticatedAt: user.authenticatedAt ?? null, lastPolledAt: null});
+  }
+
+  async commitDeviceDenial(tx: Store, user: {id: string; sessionId: string}, candidate: AppAuthDeviceRequestsRow, approvalToken: string): Promise<DeviceApproval> {
+    await this.lockDeviceDecision(tx, user, candidate, approvalToken);
+    return this.decideDevice(tx, candidate, {status: "denied"});
+  }
+
+  /** Checks the deciding session, account and approval value under the locks the decision is written with. */
+  private async lockDeviceDecision(tx: Store, user: {id: string; sessionId: string}, candidate: AppAuthDeviceRequestsRow,
+    approvalToken: string): Promise<AppAuthUsersRow> {
+    const token = validateDeviceApprovalToken(approvalToken);
+    const locked = await this.lockSessionUser(tx, user.sessionId);
+    if (locked.id !== user.id || !verifyDeviceApprovalToken(candidate.deviceCodeHash, candidate.id, locked.id, token)) {
+      throw new AuthError("device_account_mismatch", 409);
+    }
+    return locked;
   }
 
   private async decideDevice(db: Store, candidate: AppAuthDeviceRequestsRow,
-    values: {status: "denied"} | {status: "approved"; userId: string; approvedAt: string; authenticatedAt: string | null}): Promise<DeviceApproval> {
+    values: {status: "denied"} | {status: "approved"; userId: string; approvedAt: string; authenticatedAt: string | null; lastPolledAt: null}): Promise<DeviceApproval> {
     const updated = await db.updatePendingDeviceRequest(candidate.id, this.timestamp(), values);
     if (!updated) throw new AuthError("device_code_used", 400);
     return {status: values.status, expiresAt: candidate.expiresAt};
@@ -433,15 +465,34 @@ export class Flows {
       throw new AuthError("authorization_pending", 400);
     }
     if (candidate.status !== "approved" || candidate.userId === null) throw new AuthError("access_denied", 400);
+    // A failed exchange leaves the request approved, so its retries keep the interval. The claim is one
+    // conditional write: polls that arrive together cannot all reach the hook.
+    const now = this.now();
+    const claimed = await this.db.claimDeviceExchange(candidate.id, new Date(now).toISOString(),
+      new Date(now - devicePolicy.intervalMillis).toISOString());
+    if (!claimed) throw new AuthError("slow_down", 400);
     return {candidate, userId: candidate.userId};
   }
 
-  async commitDeviceExchange(tx: Store, candidate: AppAuthDeviceRequestsRow): Promise<Tokens> {
+  async commitDeviceExchange(tx: Store, candidate: AppAuthDeviceRequestsRow, authorize?: (user: AuthUser) => Promise<void>): Promise<Tokens> {
+    // The account is locked before the device request, the order approval and account merges use, and stays
+    // locked while the hook runs.
+    const owner = candidate.userId === null ? undefined : await tx.user(candidate.userId);
+    const user = owner && await tx.lockUser(owner.id, owner.sessionVersion);
+    if (!user) throw new AuthError("access_denied", 400);
     const claimed = await tx.updateApprovedDeviceRequest(candidate.id, this.timestamp(), {status: "exchanged", consumedAt: this.timestamp()});
-    if (!claimed || claimed.userId === null) throw new AuthError("access_denied", 400);
-    const user = await tx.user(claimed.userId);
-    if (!user || user.disabledAt !== null) throw new AuthError("access_denied", 400);
-    return this.issue(tx, user, "native", claimed.authenticatedAt) as Promise<Tokens>;
+    if (!claimed || claimed.userId !== user.id) throw new AuthError("access_denied", 400);
+    await authorize?.(publicUser(user));
+    // The hook shares this transaction and takes time, so the account and the code lifetime are read again.
+    const current = await tx.user(user.id);
+    if (!current || current.disabledAt !== null) throw new AuthError("access_denied", 400);
+    if (Date.parse(claimed.expiresAt) <= this.now()) throw new AuthError("expired_token", 400);
+    return this.issue(tx, current, "native", claimed.authenticatedAt) as Promise<Tokens>;
+  }
+
+  /** Ends a request the application refused. An exchange that another poll has already completed stays. */
+  async refuseDeviceExchange(candidate: AppAuthDeviceRequestsRow): Promise<void> {
+    await this.db.updateApprovedDeviceRequest(candidate.id, this.timestamp(), {status: "denied"});
   }
 
   async prepareRefresh(refreshToken: string) {
@@ -633,12 +684,21 @@ export class Flows {
     return row;
   }
 
-  /** Locks the account at the version this session was issued for, so a revocation cannot land between the session check and the write. */
+  /**
+   * Locks a live session, then its account at the version the session was issued for, so neither a logout nor
+   * an account revocation can land between this check and the write. Keep this order: session, then account.
+   */
   async lockSessionUser(tx: Store, sessionId: string): Promise<AppAuthUsersRow> {
-    const session = await tx.session(sessionId);
-    const user = session && await tx.lockUser(session.userId, session.userSessionVersion);
-    if (!user) throw new AuthError("invalid_token", 401);
-    return user;
+    const session = await this.lockSession(tx, await tx.session(sessionId));
+    if (session) {
+      const now = this.now();
+      const state = await this.familyState(tx, session, now);
+      if (!state.expired && accessExpiry(session, state, now) !== undefined) {
+        const user = await tx.lockUser(session.userId, session.userSessionVersion);
+        if (user) return user;
+      }
+    }
+    throw new AuthError("invalid_token", 401);
   }
 
   private lockSession(tx: Store, candidate: AppAuthSessionsRow | null | undefined, tokenHash?: string): Promise<AppAuthSessionsRow | undefined> {

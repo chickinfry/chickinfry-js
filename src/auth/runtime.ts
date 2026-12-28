@@ -4,7 +4,7 @@ import { createStore, encodeTimestampValue, cleanupBudgetMillis, type DatabasePo
 import type { Store } from "./core/store.js";
 import { Flows } from "./core/flows.js";
 import { AuthError } from "./core/errors.js";
-import { normalizeEmail, validateToken, cleanupCandidates, cleanupPage, emailPolicy, signupPolicy, emailLinkBase, renderAuthMail, pastedValue, type SessionPolicy } from "./core/rules.js";
+import { normalizeEmail, validateToken, cleanupCandidates, cleanupPage, emailPolicy, signupPolicy, devicePolicy, emailLinkBase, renderAuthMail, pastedValue, type SessionPolicy } from "./core/rules.js";
 import { coreVersion } from "./core/version.js";
 import { resolveSignupRateLimit } from "./signup-rate-limit.js";
 import { resolveAbuseLimits } from "./abuse-limits.js";
@@ -31,6 +31,14 @@ export interface UserCreationHooks {
    */
   signupAttempting?(transaction: DatabasePort, attempt: string): Promise<SignupHookResult>;
   committed?(user: AuthUser): Promise<void>;
+  /**
+   * Decides whether this account may sign a device in. Runs in the transaction that approves a device request and
+   * again in the one that issues its session, with the signup hooks' handle and time budget. A rejection, a thrown
+   * error or a timeout rolls that transaction back. A rejection at issuance also ends the request as denied,
+   * without passing its reason to the polling device; a failure leaves it approved for a later poll.
+   * Denying a request never runs it.
+   */
+  deviceAuthorizing?(transaction: DatabasePort, user: AuthUser): Promise<SignupHookResult>;
   inviteManaging?(transaction: DatabasePort, actor: AuthActor, projectId: string): Promise<void>;
 }
 
@@ -55,6 +63,24 @@ export type VendorSessionVerifier = (request: Request) => Promise<VerifiedVendor
 const day = 24 * 60 * 60_000;
 const cleanupLimit = 2;
 const signupHookBudgetMillis = 5_000;
+/** How a leased hook's failures and rejections reach the caller and the log. */
+interface LeasedHookOutcome {
+  readonly failedCode: string;
+  readonly failedCause: string;
+  readonly timeoutCause: string;
+  readonly rejectedCode: string;
+  readonly rejectedStatus: number;
+  /** Keeps the application's wording out of the error, for callers that have not signed in. */
+  readonly withholdReason?: boolean;
+  readonly rejected?: () => void;
+}
+const signupHookOutcome: LeasedHookOutcome = {failedCode: "user_creation_failed", failedCause: "user_creation_failed",
+  timeoutCause: "signup_hook_timeout", rejectedCode: signupPolicy.creationRejectedCode, rejectedStatus: 422};
+const deviceHookOutcome: LeasedHookOutcome = {failedCode: devicePolicy.checkFailedCode, failedCause: devicePolicy.checkFailedCode,
+  timeoutCause: "device_hook_timeout", rejectedCode: devicePolicy.rejectedCode, rejectedStatus: 403};
+// Polling clients stop on the standard device grant code, which is what a refused exchange has to return.
+const deviceExchangeHookOutcome: LeasedHookOutcome = {...deviceHookOutcome, rejectedCode: "access_denied", rejectedStatus: 400,
+  withholdReason: true};
 interface HookBatchStatement {
   readonly sql: string;
   readonly parameters?: readonly unknown[];
@@ -659,8 +685,14 @@ export class Auth {
     if (hook) await this.leasedHook(port, lease => hook.call(this.hooks, lease, attempt));
   }
 
-  /** Runs a signup hook on a leased handle of the open transaction with the shared time budget. */
-  private async leasedHook(port: DatabasePort, call: (lease: DatabasePort) => Promise<SignupHookResult>): Promise<void> {
+  private deviceAuthorizing(port: DatabasePort, outcome: LeasedHookOutcome): ((user: AuthUser) => Promise<void>) | undefined {
+    const hook = this.hooks.deviceAuthorizing;
+    return hook && (user => this.leasedHook(port, lease => hook.call(this.hooks, lease, user), outcome));
+  }
+
+  /** Runs a hook on a leased handle of the open transaction with the shared time budget. */
+  private async leasedHook(port: DatabasePort, call: (lease: DatabasePort) => Promise<SignupHookResult>,
+    outcome: LeasedHookOutcome = signupHookOutcome): Promise<void> {
     const started = performance.now();
     let active = true, timedOut = false;
     let pending: Promise<unknown> = Promise.resolve();
@@ -668,9 +700,9 @@ export class Auth {
       active = false;
       if (!timedOut) {
         timedOut = true;
-        try { console.error(JSON.stringify({cause: "signup_hook_timeout", elapsedMillis: Math.round(performance.now() - started)})); } catch {}
+        try { console.error(JSON.stringify({cause: outcome.timeoutCause, elapsedMillis: Math.round(performance.now() - started)})); } catch {}
       }
-      return new AuthError("user_creation_failed", 500);
+      return new AuthError(outcome.failedCode, 500);
     };
     const remaining = () => {
       if (!active) throw new Error("The transaction is no longer active.");
@@ -776,12 +808,15 @@ export class Auth {
       ]);
     } catch {
       if (!timedOut) {
-        try { console.error(JSON.stringify({cause: "user_creation_failed"})); } catch {}
+        try { console.error(JSON.stringify({cause: outcome.failedCause})); } catch {}
       }
-      throw new AuthError("user_creation_failed", 500);
+      throw new AuthError(outcome.failedCode, 500);
     }
     finally { active = false; clearTimeout(timer); }
-    if (rejection !== undefined) throw publicRejection(signupPolicy.creationRejectedCode, 422, rejection);
+    if (rejection === undefined) return;
+    outcome.rejected?.();
+    throw outcome.withholdReason ? new AuthError(outcome.rejectedCode, outcome.rejectedStatus)
+      : publicRejection(outcome.rejectedCode, outcome.rejectedStatus, rejection);
   }
 
   async session(accessToken: string, transport: SessionTransport = "native"): Promise<{ id: string; email: string; sessionId: string; authenticatedAt: string | null; expiresAt: string; emailVerified: boolean }> {
@@ -903,20 +938,31 @@ export class Auth {
     return this.flows.describeDevice(code, callerIp, user?.id);
   }
 
-  async approveDeviceAuthorization(user: {id: string; sessionId: string; authenticatedAt?: string | null}, code: string, callerIp?: string) {
-    const candidate = await this.flows.prepareDeviceApproval(user, code, callerIp);
-    return this.port.transaction(port => this.flows.commitDeviceApproval(createStore(port), user, candidate));
+  async approveDeviceAuthorization(user: {id: string; sessionId: string; authenticatedAt?: string | null}, code: string, approvalToken: string, callerIp?: string) {
+    const candidate = await this.flows.prepareDeviceApproval(user, code, approvalToken, callerIp);
+    return this.port.transaction(port => this.flows.commitDeviceApproval(createStore(port), user, candidate, approvalToken,
+      this.deviceAuthorizing(port, deviceHookOutcome)));
   }
 
-  async denyDeviceAuthorization(user: {id: string}, code: string, callerIp?: string) {
-    return this.flows.denyDevice(user, code, callerIp);
+  async denyDeviceAuthorization(user: {id: string; sessionId: string}, code: string, approvalToken: string, callerIp?: string) {
+    const candidate = await this.flows.prepareDeviceDecision(user, code, approvalToken, callerIp);
+    return this.port.transaction(port => this.flows.commitDeviceDenial(createStore(port), user, candidate, approvalToken));
   }
 
   async pollDeviceAuthorization(deviceCode: string, callerIp?: string): Promise<Tokens> {
     const {candidate} = await this.flows.pollDevice(deviceCode, callerIp);
-    const tokens = await this.port.transaction(port => this.flows.commitDeviceExchange(createStore(port), candidate));
-    this.scheduleCleanup();
-    return tokens;
+    let refused = false;
+    const outcome = {...deviceExchangeHookOutcome, rejected: () => { refused = true; }};
+    try {
+      const tokens = await this.port.transaction(port => this.flows.commitDeviceExchange(createStore(port), candidate,
+        this.deviceAuthorizing(port, outcome)));
+      this.scheduleCleanup();
+      return tokens;
+    } catch (error) {
+      // Stored after the rollback, which discards what the refusing hook wrote.
+      if (refused) await this.flows.refuseDeviceExchange(candidate);
+      throw error;
+    }
   }
 
   async refresh(refreshToken: string): Promise<Tokens> {

@@ -34,6 +34,8 @@ export interface DeviceDetails {
   readonly deviceName: string | null;
   readonly createdAt: string;
   readonly expiresAt: string;
+  readonly userId: string | null;
+  readonly approvalToken: string | null;
 }
 
 export interface DeviceApproval {

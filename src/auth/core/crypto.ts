@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomInt, scrypt, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, randomBytes, randomInt, scrypt, timingSafeEqual } from "node:crypto";
 import { Buffer } from "node:buffer";
 
 const prefix = "scrypt$32768$8$3$";
@@ -64,4 +64,22 @@ export function hashCode(email: string, code: string): string {
 
 export function verifyCode(email: string, code: string, expected: string): boolean {
   return timingSafeEqual(Buffer.from(hashCode(email, code), "hex"), Buffer.from(expected, "hex"));
+}
+
+/**
+ * Binds a pending device request preview to the signed-in subject that reviewed it.
+ * The request id never leaves the server, so a device client that knows its own device code
+ * still cannot compute the token.
+ */
+export function deviceApprovalToken(deviceCodeHash: string, requestId: string, userId: string): string {
+  return createHmac("sha256", deviceCodeHash)
+    .update(`device-approval\0${requestId}\0${userId}`)
+    .digest("base64url");
+}
+
+export function verifyDeviceApprovalToken(deviceCodeHash: string, requestId: string, userId: string, token: string): boolean {
+  if (typeof token !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(token)) return false;
+  const expected = Buffer.from(deviceApprovalToken(deviceCodeHash, requestId, userId));
+  const actual = Buffer.from(token);
+  return expected.length === actual.length && timingSafeEqual(expected, actual);
 }

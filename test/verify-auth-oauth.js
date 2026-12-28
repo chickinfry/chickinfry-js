@@ -815,7 +815,9 @@ test("oauth merge of an unverified account refuses access prepared before the ow
   await t.test("approved device", async t => {
     const {squatter, account, owner} = await preparedTakeover(t, port);
     const device = await squatter.auth.startDeviceAuthorization({}, "2001:db8::" + randomUUID().slice(0, 4));
-    await squatter.auth.approveDeviceAuthorization(await squatter.auth.session(account.accessToken), device.userCode);
+    const session = await squatter.auth.session(account.accessToken);
+    const described = await squatter.auth.describeDeviceAuthorization(device.userCode, undefined, session);
+    await squatter.auth.approveDeviceAuthorization(session, device.userCode, described.approvalToken);
     await owner.signIn();
     await rejectsWith(squatter.auth.pollDeviceAuthorization(device.deviceCode), "access_denied");
   });
@@ -851,7 +853,9 @@ test("oauth merge refuses sign-in steps that overlap it", {skip: !url}, async t 
   await t.test("device approval", async t => {
     const {squatter, account, auth} = await overlapping(t, /^select .*app_auth_device_requests/is);
     const device = await squatter.auth.startDeviceAuthorization({}, "2001:db8::" + randomUUID().slice(0, 4));
-    await rejectsWith(auth.approveDeviceAuthorization(await squatter.auth.session(account.accessToken), device.userCode), "invalid_token");
+    const session = await squatter.auth.session(account.accessToken);
+    const described = await squatter.auth.describeDeviceAuthorization(device.userCode, undefined, session);
+    await rejectsWith(auth.approveDeviceAuthorization(session, device.userCode, described.approvalToken), "invalid_token");
     await rejectsWith(squatter.auth.pollDeviceAuthorization(device.deviceCode), "authorization_pending");
   });
   await t.test("account link", async t => {

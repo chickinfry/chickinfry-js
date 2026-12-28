@@ -186,6 +186,9 @@ export function createStore(port: DatabasePort): RuntimeStore {
       c => and(c.status.eq("pending"), c.expiresAt.gt(at)), values),
     updateApprovedDeviceRequest: (id, at, values) => db.appAuthDeviceRequests.updateIf({id},
       c => and(c.status.eq("approved"), c.consumedAt.isNull(), c.expiresAt.gt(at)), values),
+    claimDeviceExchange: (id, at, before) => db.appAuthDeviceRequests.updateIf({id},
+      c => and(c.status.eq("approved"), c.consumedAt.isNull(), c.expiresAt.gt(at),
+        or(c.lastPolledAt.isNull(), c.lastPolledAt.lte(before))), {lastPolledAt: at}),
     deleteDeviceRequest: async id => { await db.appAuthDeviceRequests.delete({id}); },
     expiredDeviceRequests: (cutoff, limit) => db.appAuthDeviceRequests.findMany({
       where: c => c.expiresAt.lte(cutoff), orderBy: c => [c.expiresAt.asc(), c.id.asc()], limit,

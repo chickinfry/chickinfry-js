@@ -67,19 +67,27 @@ export async function invokeAuth(auth: Auth, operation: string, input: unknown, 
         verification_uri: started.verificationUri, expires_at: started.expiresAt};
     }
     case "auth.describe_device_authorization": {
-      // Without a client address the guesses can only be counted per signed-in person.
-      const user = callerIp ? undefined : await authenticatedUser(auth, browser, request);
+      // Resolve the signed-in account whenever credentials are present (or whenever no caller IP
+      // exists to count guesses) so describe binds the approval token to the shown subject.
+      const hasCredential = browser ? Boolean(browser.credential) : request.headers.has("authorization");
+      const user = hasCredential || !callerIp ? await authenticatedUser(auth, browser, request) : undefined;
       const details = await auth.describeDeviceAuthorization(text("user_code"), callerIp, user);
-      return {device_name: details.deviceName, created_at: details.createdAt, expires_at: details.expiresAt};
+      return {
+        device_name: details.deviceName,
+        created_at: details.createdAt,
+        expires_at: details.expiresAt,
+        user_id: details.userId,
+        approval_token: details.approvalToken,
+      };
     }
     case "auth.approve_device_authorization": {
       const user = await authenticatedUser(auth, browser, request);
-      const result = await auth.approveDeviceAuthorization(user, text("user_code"), callerIp);
+      const result = await auth.approveDeviceAuthorization(user, text("user_code"), text("approval_token"), callerIp);
       return {status: result.status, expires_at: result.expiresAt};
     }
     case "auth.deny_device_authorization": {
       const user = await authenticatedUser(auth, browser, request);
-      const result = await auth.denyDeviceAuthorization(user, text("user_code"), callerIp);
+      const result = await auth.denyDeviceAuthorization(user, text("user_code"), text("approval_token"), callerIp);
       return {status: result.status};
     }
     case "auth.poll_device_authorization": return tokens(await auth.pollDeviceAuthorization(text("device_code"), callerIp));

@@ -37,6 +37,8 @@ export const devicePolicy = Object.freeze({
   maximumDeviceNameLength: 64,
   alphabet: "ABCDEFGHJKLMNPQRSTVWXYZ23456789",
   codeLength: 8,
+  rejectedCode: "device_authorization_rejected",
+  checkFailedCode: "device_authorization_check_failed",
 });
 
 /** The user code is shown grouped as XXXX-XXXX; input is normalized to the same form. */
@@ -69,6 +71,13 @@ export function deviceName(value: unknown): string | null {
     throw new AuthError("invalid_input", 400);
   }
   return name;
+}
+
+export function validateDeviceApprovalToken(value: unknown): string {
+  if (typeof value !== "string" || !/^[A-Za-z0-9_-]{43}$/.test(value)) {
+    throw new AuthError("invalid_input", 400);
+  }
+  return value;
 }
 
 export function actionTokenExpiry(kind: ActionTokenKind, now: number): string {
