@@ -299,7 +299,7 @@ function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindB
   const pagePort:DatabasePort={async query(query,values){sql=query;parameters=values;return [];},async transaction(work){return work(this);}};
   const pages = new Repository<Page,Page,Page,Pick<Page,"id">>(pagePort,pageTable);
   const where = async (filter: Filter) => { await pages.findMany({where: filter as never}); return sql.slice(sql.indexOf(" where ") + 1); };
-  const {a,b,c} = pageTable.columns;
+  const {a,b,c,id} = pageTable.columns;
   await pages.findMany({where: or(a.gt(1), and(a.eq(1), b.gt(2)))});
   assert.equal(sql, 'select "a", "b", "c", "id" from "public"."pages" where ("a", "b") > ($1, $2)');
   assert.deepEqual(parameters,[1,2]);
@@ -318,6 +318,10 @@ function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindB
   const kept = [
     'where ("a" > $1 or ("a" = $2 and "b" < $3))',
     'where ("a" >= $1 or ("a" = $2 and "b" > $3))',
+    'where ("a" > $1 or ("a" = $2 and "b" > $3 and "b" = $4 and "c" > $5))',
+    'where ("a" < $1 or ("a" = $2 and "b" < $3 and "b" = $4 and "c" < $5))',
+    'where ("a" > $1 or ("a" = $2 and "b" > $3 and "b" = $4 and "c" >= $5))',
+    'where ("a" > $1 or ("a" = $2 and ("b" > $3 or ("b" = $4 and "c" > $5 and "c" = $6 and "id" > $7))))',
     'where ("a" > $1 or ("a" = $2 and "b" > $3))',
     'where ("a" > $1 or ("b" = $2 and "c" > $3))',
     'where ("a" > $1 or ("a" >= $2 and "b" > $3))',
@@ -333,6 +337,10 @@ function verifySelectTypes(manyOptions: FindManyOptions<Row>, byIdOptions: FindB
   const mixed = [
     or(a.gt(1), and(a.eq(1), b.lt(2))),
     or(a.gte(1), and(a.eq(1), b.gt(2))),
+    or(a.gt(1), and(a.eq(1), b.gt(2), b.eq(2), c.gt(3))),
+    or(a.lt(9), and(a.eq(9), b.lt(8), b.eq(8), c.lt(7))),
+    or(a.gt(1), and(a.eq(1), b.gt(2), b.eq(2), c.gte(3))),
+    or(a.gt(1), and(a.eq(1), or(b.gt(2), and(b.eq(2), c.gt(3), c.eq(3), id.gt(4))))),
     or(a.gt(1), and(a.eq(2), b.gt(3))),
     or(a.gt(1), and(b.eq(2), c.gt(3))),
     or(a.gt(1), and(a.gte(1), b.gt(2))),

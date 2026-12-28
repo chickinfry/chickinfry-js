@@ -158,7 +158,7 @@
     },
     {
       "path": "src/orm.ts",
-      "sha256": "364886c09f2ba8b4d0c0c0373d9f588064c427e2ec890f366b27cf0a24680b55"
+      "sha256": "7a9f1cc7f30322561e58534baab128693296de9bf335fb1760df53629a9266c6"
     },
     {
       "path": "src/realtime/client.ts",

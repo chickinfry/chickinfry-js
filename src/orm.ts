@@ -1100,19 +1100,14 @@ function matchKeysetSteps(filter: LogicalFilter, table: object, ancestors: Set<o
   const nested = (node: Filter): KeysetStep[] | null => {
     const head = leaf(node);
     if (head) return isStrict(head) ? [head] : null;
-    // A conjunction with several remaining terms stands for or(first term, and(rest)).
-    const branch = node.kind === "and" && Array.isArray(node.filters) && node.filters.length >= 2
-      ? {kind: "or", filters: [node.filters[0]!, {kind: "and", filters: node.filters.slice(1)}]}
-      : node;
-    if (branch.kind !== "or" || !Array.isArray(branch.filters) || branch.filters.length !== 2) return null;
-    const first = leaf(branch.filters[0]!);
+    if (node.kind !== "or" || !Array.isArray(node.filters) || node.filters.length !== 2) return null;
+    const first = leaf(node.filters[0]!);
     if (!first || !isStrict(first)) return null;
-    const rest = branch.filters[1]!;
-    if (rest.kind !== "and" || !Array.isArray(rest.filters) || rest.filters.length < 2) return null;
+    const rest = node.filters[1]!;
+    if (rest.kind !== "and" || !Array.isArray(rest.filters) || rest.filters.length !== 2) return null;
     const tied = leaf(rest.filters[0]!);
     if (!tied || !sameColumnValue(tied, first)) return null;
-    const tail = rest.filters.length === 2 ? rest.filters[1]! : {kind: "and", filters: rest.filters.slice(1)};
-    const next = nested(tail);
+    const next = nested(rest.filters[1]!);
     return next ? [first, ...next] : null;
   };
 

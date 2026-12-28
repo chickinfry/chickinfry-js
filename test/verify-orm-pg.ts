@@ -394,6 +394,119 @@ try {
   assert.equal(results.filter((row) => row === undefined).length, attempts - limit);
   assert.deepEqual(await organizations.findById({id: target.id}), {...target, weight: limit, note: null});
   console.log("incrementIf: empty patch, omitted patch, set patch and concurrent limit match");
+
+  // Keyset row-comparison soundness and next-page pagination against real PostgreSQL 17.
+  interface KeysetRow {id:number; a:number; b:number; c:number; d:number}
+  const intCol = (databaseName: string) => ({
+    databaseName,
+    kind: "integer" as const,
+    encode: (value: number) => value,
+    decode: (value: unknown) => value as number,
+  });
+  const keysetTable = defineTable<KeysetRow>({
+    name: "keyset_probe", primaryKey: ["id"], updateColumns: [],
+    columns: {id: intCol("id"), a: intCol("a"), b: intCol("b"), c: intCol("c"), d: intCol("d")},
+  });
+  await client.query(`
+    drop table if exists keyset_probe;
+    create table keyset_probe (id int primary key, a int not null, b int not null, c int not null, d int not null);
+    insert into keyset_probe values
+      (1, 1, 3, 0, 0),
+      (2, 1, 2, 4, 0),
+      (3, 2, 0, 0, 0),
+      (4, 1, 2, 3, 0),
+      (5, 1, 2, 3, 5),
+      (6, 9, 7, 0, 0),
+      (7, 9, 8, 6, 0),
+      (8, 8, 9, 9, 9),
+      (9, 1, 2, 4, 1),
+      (10, 1, 3, 2, 2);
+  `);
+  const keysetRepo = new Repository<KeysetRow, KeysetRow, KeysetRow, Pick<KeysetRow, "id">>(port, keysetTable);
+  const {a, b, c, d} = keysetTable.columns;
+  const soundnessCases: readonly [string, Filter, string, readonly number[]][] = [
+    [
+      "nested invalid conjunction ascending",
+      or(a.gt(1), and(a.eq(1), b.gt(2), b.eq(2), c.gt(3))),
+      "select id from keyset_probe where (a > 1 or (a = 1 and b > 2 and b = 2 and c > 3)) order by id",
+      [3, 6, 7, 8],
+    ],
+    [
+      "nested invalid conjunction descending",
+      or(a.lt(9), and(a.eq(9), b.lt(8), b.eq(8), c.lt(7))),
+      "select id from keyset_probe where (a < 9 or (a = 9 and b < 8 and b = 8 and c < 7)) order by id",
+      [1, 2, 3, 4, 5, 8, 9, 10],
+    ],
+    [
+      "nested invalid conjunction inclusive",
+      or(a.gt(1), and(a.eq(1), b.gt(2), b.eq(2), c.gte(3))),
+      "select id from keyset_probe where (a > 1 or (a = 1 and b > 2 and b = 2 and c >= 3)) order by id",
+      [3, 6, 7, 8],
+    ],
+    [
+      "deeply nested invalid conjunction",
+      or(a.gt(1), and(a.eq(1), or(b.gt(2), and(b.eq(2), c.gt(3), c.eq(3), d.gt(4))))),
+      "select id from keyset_probe where (a > 1 or (a = 1 and (b > 2 or (b = 2 and c > 3 and c = 3 and d > 4)))) order by id",
+      [1, 3, 6, 7, 8, 10],
+    ],
+  ];
+  for (const [label, filter, rawSql, expectedIds] of soundnessCases) {
+    const rawIds = (await client.query(rawSql)).rows.map(row => row.id as number);
+    assert.deepEqual(rawIds, expectedIds, `raw SQL baseline mismatch for ${label}`);
+    const ormIds = (await keysetRepo.findMany({where: filter, orderBy: k => k.id.asc()})).map(row => row.id);
+    assert.deepEqual(ormIds, rawIds, `${label}: ORM returned different rows than original SQL`);
+    assert.doesNotMatch(port.statements.at(-1)!, /\("a", "b"/, `${label} must not rewrite into a row comparison`);
+  }
+
+  // Valid keyset pagination across tied keys must still rewrite to row comparison and preserve exact order.
+  const pageSize = 3;
+  const pagedIds: number[] = [];
+  let cursor: KeysetRow | undefined;
+  for (;;) {
+    const last = cursor;
+    const page = await keysetRepo.findMany({
+      where: last
+        ? or(a.gt(last.a), and(a.eq(last.a), or(b.gt(last.b), and(b.eq(last.b), or(c.gt(last.c), and(c.eq(last.c), d.gt(last.d)))))))
+        : undefined,
+      orderBy: [a.asc(), b.asc(), c.asc(), d.asc()],
+      limit: pageSize,
+    });
+    if (last) {
+      assert.match(port.statements.at(-1)!, /where \("a", "b", "c", "d"\) > \(\$1, \$2, \$3, \$4\)/);
+    }
+    pagedIds.push(...page.map(row => row.id));
+    if (page.length < pageSize) break;
+    cursor = page.at(-1);
+  }
+  const allOrderedIds = (await client.query("select id from keyset_probe order by a asc, b asc, c asc, d asc")).rows.map(row => row.id as number);
+  assert.deepEqual(pagedIds, allOrderedIds, "valid nested keyset pagination must match full ordered scan");
+
+  // Confirm PostgreSQL uses the composite B-tree index condition for valid keyset next-page reads.
+  await client.query(`
+    drop table if exists keyset_index_probe;
+    create table keyset_index_probe (id int primary key, a int not null, b int not null, c int not null, d int not null);
+    insert into keyset_index_probe select g, g / 50, g % 50, g, 0 from generate_series(1, 50000) g;
+    create index keyset_index_probe_ab on keyset_index_probe (a, b, id);
+    analyze keyset_index_probe;
+  `);
+  const indexTable = defineTable<KeysetRow>({
+    name: "keyset_index_probe", primaryKey: ["id"], updateColumns: [],
+    columns: {id: intCol("id"), a: intCol("a"), b: intCol("b"), c: intCol("c"), d: intCol("d")},
+  });
+  const indexRepo = new Repository<KeysetRow, KeysetRow, KeysetRow, Pick<KeysetRow, "id">>(port, indexTable);
+  const {a: ia, b: ib} = indexTable.columns;
+  const pageRows = await indexRepo.findMany({
+    where: or(ia.gt(500), and(ia.eq(500), ib.gt(20))),
+    orderBy: [ia.asc(), ib.asc()],
+    limit: 20,
+  });
+  const nextSql = port.statements.at(-1)!;
+  assert.match(nextSql, /where \("a", "b"\) > \(\$1, \$2\)/);
+  assert.equal(pageRows.length, 20);
+  const explainRows = (await client.query(`explain (format text, costs off) ${nextSql}`, [500, 20, 20])).rows;
+  const explainPlan = explainRows.map(row => String(Object.values(row)[0])).join("\n");
+  assert.match(explainPlan, /Index Cond: \(ROW\(a, b\) > ROW\(500, 20\)\)/, `expected row-comparison Index Cond:\n${explainPlan}`);
+  console.log("keyset soundness and next-page index condition: verified on PostgreSQL 17");
   console.log("ORM_PG_OK");
 } finally {
   await Promise.all(clients.map((open) => open.end().catch(() => {})));
