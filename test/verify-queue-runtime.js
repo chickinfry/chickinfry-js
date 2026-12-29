@@ -126,8 +126,26 @@ test("failed-message retention uses the same boundary for listing, both retry ta
         " leased_until text, failed_at text, last_error_code text, created_at text)");
       const port = {
         async query(statement, params) {
-          const query = sql.prepare(statement.replaceAll('"public".', "").replace(/\$(\d+)/g, "?$1"));
-          return query.all(Object.fromEntries(params.map((value, index) => [String(index + 1), value])));
+          // The statement that deletes rows and inserts them again in the order of the parameters, one step at a time.
+          const moved = /^with removed as \((delete from (.+?) where .+? returning (.+?))\), inserted as \(/s.exec(statement);
+          if (moved) {
+            const [, remove, table, columns] = moved;
+            const removed = (await this.query(remove, params)).sort((a, b) => params.indexOf(a.id) - params.indexOf(b.id));
+            const names = columns.split(", ");
+            for (const row of removed) {
+              await this.query(`insert into ${table} (${columns}) values (${names.map((_, index) => `$${index + 1}`).join(", ")})`,
+                names.map(name => row[name.replaceAll('"', "")]));
+            }
+            return [{count: String(removed.length)}];
+          }
+          // SQLite runs one transaction at a time, so it has no row locks, and it has neither a changing statement
+          // inside WITH nor DEFAULT inside VALUES. The statements are written for PostgreSQL.
+          const counted = /^with (\w+) as \((.*) returning 1\) select count\(\*\)::text as count from \1$/s.exec(statement);
+          const text = counted ? counted[2] + " returning 1"
+            : statement.replace(/ for update$/, "").replace(/\bdefault\b(?=[,)])/g, "null");
+          const query = sql.prepare(text.replaceAll('"public".', "").replace(/\$(\d+)/g, "?$1"));
+          const rows = query.all(Object.fromEntries(params.map((value, index) => [String(index + 1), value])));
+          return counted ? [{count: String(rows.length)}] : rows;
         },
         async transaction(work) {
           sql.exec("begin");

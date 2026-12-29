@@ -3,6 +3,8 @@ import type { Filter, Order, Repository, TableDefinition } from "./orm.js";
 export const insertIfAbsentKey: unique symbol = /* @__PURE__ */ Symbol("insertIfAbsent");
 export const findFirstPartitionHeadKey: unique symbol = /* @__PURE__ */ Symbol("findFirstPartitionHead");
 export const findFirstValuesKey: unique symbol = /* @__PURE__ */ Symbol("findFirstValues");
+export const lockFirstKey: unique symbol = /* @__PURE__ */ Symbol("lockFirst");
+export const reinsertKey: unique symbol = /* @__PURE__ */ Symbol("reinsert");
 
 type StringKey<Row> = Extract<keyof Row, string>;
 type FilterInput<Row extends object> = Filter | ((columns: TableDefinition<Row>["columns"]) => Filter);
@@ -77,4 +79,40 @@ export function findFirstValues<
   queries: Queries,
 ): Promise<FirstValueResults<Row, Queries>> {
   return repository[findFirstValuesKey](queries) as Promise<FirstValueResults<Row, Queries>>;
+}
+
+export interface LockFirstOptions<Row extends object> {
+  readonly where: FilterInput<Row>;
+  /** The order the rows are locked in. */
+  readonly orderBy: OrderInput<Row>;
+  readonly limit: number;
+}
+
+/**
+ * Locks the first matching rows against every other change until the transaction ends, taking the locks in
+ * `orderBy` order, and returns their primary keys in that order. PostgreSQL only; call it in a transaction.
+ */
+export function lockFirst<Row extends object, Insert extends object, Update extends object, Key extends object>(
+  repository: Repository<Row, Insert, Update, Key>,
+  options: LockFirstOptions<Row>,
+): Promise<Key[]> {
+  return repository[lockFirstKey](options) as Promise<Key[]>;
+}
+
+export interface ReinsertOptions<Row extends object, Key extends object> {
+  /** The rows to reinsert, in the order they are inserted. */
+  readonly keys: readonly Key[];
+  /** The columns that take their database default again instead of their stored value. */
+  readonly renew: readonly StringKey<Row>[];
+}
+
+/**
+ * Deletes rows by their single-column primary key and inserts them again with one statement, without their
+ * values leaving the database, and returns how many rows were inserted. PostgreSQL only; the rows must be locked.
+ */
+export function reinsert<Row extends object, Insert extends object, Update extends object, Key extends object>(
+  repository: Repository<Row, Insert, Update, Key>,
+  options: ReinsertOptions<Row, Key>,
+): Promise<number> {
+  return repository[reinsertKey](options as never);
 }

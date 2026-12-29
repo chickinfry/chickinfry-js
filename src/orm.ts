@@ -2,9 +2,13 @@ import {
   findFirstPartitionHeadKey,
   findFirstValuesKey,
   insertIfAbsentKey,
+  lockFirstKey,
+  reinsertKey,
   type FindFirstPartitionHeadOptions,
   type FirstValueQueries,
+  type LockFirstOptions,
   type PartitionHeadCondition,
+  type ReinsertOptions,
 } from "./orm-internal.js";
 
 export class MissingMutationTargetError extends Error {
@@ -494,6 +498,39 @@ export class Repository<
   /** @internal */
   async [insertIfAbsentKey](row: Insert & PrimaryKey): Promise<boolean> {
     return (await this.insertRow(row, "ignore")).length !== 0;
+  }
+
+  /** @internal */
+  async [lockFirstKey](options: LockFirstOptions<Row>): Promise<object[]> {
+    const parameters: unknown[] = [];
+    const where = this.compileWhere(options.where, parameters);
+    const order = this.compileOrderBy(options.orderBy);
+    if (where === "" || order === "") throw new Error("A row lock requires a condition and an order.");
+    assertNonNegativeInteger(options.limit, "limit");
+    parameters.push(options.limit);
+    const keys = this.table.primaryKey;
+    const sql = `select ${this.selectList(undefined, keys)} from ${this.relation}${where}` +
+      ` order by ${order} limit $${parameters.length} for update`;
+    return this.decodeRows(await queryDatabase(this.database, sql, parameters), keys);
+  }
+
+  /** @internal */
+  async [reinsertKey](options: ReinsertOptions<Row, PrimaryKey>): Promise<number> {
+    if (options.keys.length === 0) return 0;
+    const primary = this.singlePrimaryKey();
+    const column = this.table.columns[primary];
+    const parameters = options.keys.map((key) => column.encodeDatabaseValue((key as Record<string, unknown>)[primary]));
+    const placeholders = parameters.map((_, index) => `$${index + 1}`).join(", ");
+    const name = quoteIdentifier(column.databaseName, "column");
+    const kept = this.selectList(undefined, this.table.columnOrder.filter((key) => !options.renew.includes(key)));
+    // Identity and default values are assigned after the sort, so they follow the order of the keys.
+    const sql = `with removed as (delete from ${this.relation} where ${name} in (${placeholders}) returning ${kept}),` +
+      ` inserted as (insert into ${this.relation} (${kept}) select ${kept} from removed` +
+      ` order by array_position(array[${placeholders}], ${name}) returning 1) select count(*)::text as count from inserted`;
+    const [row] = await queryDatabase(this.database, sql, parameters);
+    const count = typeof row?.count === "string" && /^\d+$/.test(row.count) ? Number(row.count) : NaN;
+    if (!Number.isSafeInteger(count)) throw new Error("Invalid row count.");
+    return count;
   }
 
   /** @internal */

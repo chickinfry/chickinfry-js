@@ -1,5 +1,5 @@
-import { findFirstPartitionHead, findFirstValues, insertIfAbsent, type FirstValueQueries, type PartitionHeadCondition } from "../orm-internal.js";
-import { and, createDatabase, or, type AppQueueMessagesInsert, type AppQueueMessagesRow, type Database, type DatabasePort } from "./private/database.js";
+import { findFirstPartitionHead, findFirstValues, insertIfAbsent, lockFirst, reinsert, type FirstValueQueries, type PartitionHeadCondition } from "../orm-internal.js";
+import { and, createDatabase, or, type AppQueueMessagesRow, type Database, type DatabasePort } from "./private/database.js";
 
 /** The result of {@link enqueue}: the message ID, or why the message was not stored. */
 export type EnqueueResult = { readonly id: string } | { readonly error: "invalid_argument" | "conflict" };
@@ -371,23 +371,30 @@ export async function listFailed(port: DatabasePort, page: { before?: { failedAt
     errorCode: row.lastErrorCode ?? "", orderingKey: row.orderingKey ?? "" }));
 }
 
-/** Finds the failed messages a target names, at most `targetLimit` of the oldest ones. */
-async function failedRows(tx: Database, target: FailedTarget, cutoff?: string): Promise<AppQueueMessagesRow[]> {
+/**
+ * Locks the failed messages a target names, at most `targetLimit` of the oldest ones, and returns their IDs
+ * oldest first. No other transaction changes them until this one ends.
+ *
+ * Every change of failed messages locks its rows in this order, {@link pruneFailed} one row at a time, so two
+ * of them wait for each other instead of deadlocking. A statement that changes many rows chooses its own order,
+ * which is why the rows are locked first.
+ */
+async function lockFailed(tx: Database, target: FailedTarget, cutoff?: string): Promise<string[]> {
   if (target === null || typeof target !== "object" || ("ids" in target) === ("all" in target)) throw new Error(invalidTarget);
-  if (!("ids" in target)) {
-    if (target.all !== true) throw new Error(invalidTarget);
-    return tx.appQueueMessages.findMany({
-      where: c => cutoff === undefined ? c.failedAt.isNotNull() : c.failedAt.gt(cutoff),
-      orderBy: c => [c.failedAt.asc(), c.id.asc()], limit: targetLimit,
-    });
+  let ids: string[] | undefined;
+  if ("ids" in target) {
+    if (!Array.isArray(target.ids)) throw new Error(invalidTarget);
+    ids = [...new Set(target.ids)];
+    if (ids.length > targetLimit) throw new Error(invalidTarget);
+  } else if (target.all !== true) {
+    throw new Error(invalidTarget);
   }
-  if (!Array.isArray(target.ids)) throw new Error(invalidTarget);
-  const ids = [...new Set(target.ids)];
-  if (ids.length > targetLimit) throw new Error(invalidTarget);
-  return tx.appQueueMessages.findMany({
-    where: c => and(cutoff === undefined ? c.failedAt.isNotNull() : c.failedAt.gt(cutoff), c.id.isIn(ids)),
+  const rows = await lockFirst(tx.appQueueMessages, {
+    where: c => and(cutoff === undefined ? c.failedAt.isNotNull() : c.failedAt.gt(cutoff),
+      ...(ids === undefined ? [] : [c.id.isIn(ids)])),
     orderBy: c => [c.failedAt.asc(), c.id.asc()], limit: targetLimit,
   });
+  return rows.map(row => row.id);
 }
 
 /**
@@ -396,50 +403,45 @@ async function failedRows(tx: Database, target: FailedTarget, cutoff?: string): 
  */
 export async function retryFailed(port: DatabasePort, target: FailedTarget, now = Date.now()): Promise<number> {
   const at = new Date(now).toISOString();
-  const cutoff = failedCutoff(now);
-  return changeFailed(port, target, async (tx, row) => {
+  return changeFailed(port, target, async (tx, ids) => {
+    const messages = tx.appQueueMessages;
     // A failed row keeps its send sequence when it is revived, so it would claim ahead of later messages of its
     // key, including those this transaction cannot see yet. Always replace it with a fresh row so the database
-    // assigns a new sequence.
-    // The revival condition is rechecked on the fresh row's still-failed predecessor inside this transaction, and
-    // the delete and insert commit together, so a concurrent delete or retry cannot resurrect it twice.
-    const revived = await tx.appQueueMessages.updateIf({ id: row.id },
-      c => and(c.failedAt.gt(cutoff), c.failedAt.eq(row.failedAt!)),
+    // assigns a new sequence. The database does that itself: inputs are large, so they are not read here.
+    const keyed = new Set((await messages.findMany({
+      where: c => and(c.id.isIn(ids), c.orderingKey.isNotNull()), select: { id: true },
+    })).map(row => row.id));
+    const changed = await messages.updateMany(c => c.id.isIn(ids),
       { attempts: 0, failedAt: null, availableAt: at, createdAt: at, leasedUntil: null, lastErrorCode: null });
-    if (!revived || row.orderingKey === null) return Boolean(revived);
-    const fresh: AppQueueMessagesInsert = {
-      attempts: 0, availableAt: at, contentHash: revived.contentHash, createdAt: at, failedAt: null,
-      fence: revived.fence, id: revived.id, idempotencyKey: revived.idempotencyKey, input: revived.input,
-      lastErrorCode: null, leasedUntil: null, maxRetries: revived.maxRetries,
-      operation: revived.operation, orderingKey: revived.orderingKey,
-    };
-    await tx.appQueueMessages.delete({ id: row.id });
-    await tx.appQueueMessages.insert(fresh);
-    return true;
-  }, cutoff);
+    // In the order the IDs were locked, which keeps their order within each key.
+    const keys = ids.filter(id => keyed.has(id)).map(id => ({ id }));
+    if (await reinsert(messages, { keys, renew: ["sendSeq"] }) !== keys.length) {
+      throw new Error("A failed message could not be moved to the end of its ordering key.");
+    }
+    return changed;
+  }, failedCutoff(now));
 }
 
 /** Deletes failed messages. Returns how many messages were deleted. */
 export async function deleteFailed(port: DatabasePort, target: FailedTarget): Promise<number> {
-  return changeFailed(port, target, (tx, { id, failedAt }) => removeFailed(tx, id, failedAt));
+  return changeFailed(port, target, (tx, ids) => tx.appQueueMessages.deleteMany(c => c.id.isIn(ids)));
 }
 
 /**
  * Changes the failed messages a target names, one page at a time when the target is every failed message.
- * Returns how many messages `change` reports as changed.
+ * `change` takes the locked rows of one page and returns how many of them it changed.
  */
 async function changeFailed(port: DatabasePort, target: FailedTarget,
-  change: (tx: Database, row: AppQueueMessagesRow) => Promise<boolean>, cutoff?: string): Promise<number> {
+  change: (tx: Database, ids: string[]) => Promise<number>, cutoff?: string): Promise<number> {
   let changed = 0;
   for (;;) {
     let page = 0;
     const read = await createDatabase(port).transaction(async tx => {
-      const rows = await failedRows(tx, target, cutoff);
-      for (const row of rows) {
-        if (await change(tx, row)) changed++, page++;
-      }
-      return rows.length;
+      const ids = await lockFailed(tx, target, cutoff);
+      if (ids.length > 0) page = await change(tx, ids);
+      return ids.length;
     });
+    changed += page;
     if (!("all" in target) || read < targetLimit || page === 0) return changed;
   }
 }

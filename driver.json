@@ -154,11 +154,11 @@
     },
     {
       "path": "src/orm-internal.ts",
-      "sha256": "30cca43e3e4f1d29ad47880db1e963702c6c5f40fa75d46b5c0b479b1ed399b6"
+      "sha256": "affbc53e5cf78249deb2a3dea02d84f18f37ac060f3ccb1095ba975e2e209c39"
     },
     {
       "path": "src/orm.ts",
-      "sha256": "7a9f1cc7f30322561e58534baab128693296de9bf335fb1760df53629a9266c6"
+      "sha256": "93d2915957b775c5932b26a5dacb5f3170dc232149625109c13f961e56cd7db9"
     },
     {
       "path": "src/realtime/client.ts",
