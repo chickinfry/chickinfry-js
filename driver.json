@@ -22,11 +22,11 @@
     },
     {
       "path": "package-lock.json",
-      "sha256": "e92470cc86036ed348fa621cd9a70a16acf344742380d939254e1dba3eefc98c"
+      "sha256": "a5f2c097d9c42bfcf167d2b37561a45c74053f1d054464e55c80c735248242dd"
     },
     {
       "path": "package.json",
-      "sha256": "5eee1ac336c987f685625655c6389748c8bfc5dd00b2ae29e83bc02d6be95baf"
+      "sha256": "2edefdd654ac06e7d447c0c5895bf146927b00f9b955fc24ebbdefe29731e5de"
     },
     {
       "path": "src/auth/abuse-limits.ts",
